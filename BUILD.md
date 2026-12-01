@@ -20,20 +20,20 @@ npm --prefix ui run build:device
 find static -type f \( -name '*.js' -o -name '*.css' -o -name '*.svg' \) -exec gzip -n -9 -f '{}' +
 ```
 
-The upstream SDK's CMake toolchain uses `/opt/jetkvm-native-buildkit`. Bubblewrap supplies that directory for the build process. Run it on a Linux host with unprivileged user namespaces enabled.
+The Q1 Pro build compiles headless (`HEADLESS=1`, no LVGL required) directly against the extracted RV1106 buildkit:
 
 ```sh
-python3 -m venv q1-build-inputs/python
-q1-build-inputs/python/bin/pip install kconfiglib==14.1.0
-. q1-build-inputs/python/bin/activate
-bwrap --dev-bind / / --tmpfs /opt \
-  --ro-bind "$PWD/q1-build-inputs/sdk" /opt/jetkvm-native-buildkit \
-  --chdir "$PWD" \
-  make _build_dev_inner BUILDKIT_PATH=/opt/jetkvm-native-buildkit VERSION_DEV=0.5.11-q1pro.4
+make build_release BUILDKIT_PATH="$PWD/q1-build-inputs/sdk" HEADLESS=1 VERSION=0.5.20-q1pro.20 SKIP_NATIVE_IF_EXISTS=0
 file bin/jetkvm_app
 ```
 
-The output should be a Linux ARM32 executable. Give it to the installer as `--app bin/jetkvm_app`. To build the same source as a release, check out its tag. The build embeds the revision and build date. [Install guide](INSTALL.md)
+Optionally build ARMv7 fixed-point `libopus.so.0` for 48 kHz stereo Opus audio:
+
+```sh
+BUILDKIT_PATH="$PWD/q1-build-inputs/sdk" tools/q1pro-image/build-opus.sh ./q1-build-inputs/opus
+```
+
+The output should be a Linux ARM32 executable. Give it to the installer as `--app bin/jetkvm_app` (and `--opus ./q1-build-inputs/opus/libopus.so.0`). To build the same source as a release, check out its tag. The build embeds the revision and build date. [Install guide](INSTALL.md)
 
 ## Test the source
 

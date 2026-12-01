@@ -1,6 +1,6 @@
-# Install JetKVM R4 on the OrayBox Q1 Pro
+# Install JetKVM R20 on the OrayBox Q1 Pro
 
-[R4 release downloads](https://github.com/mansur54321/jetkvm-q1pro/releases/tag/v0.1.0-q1pro.4)
+[R20 release downloads](https://github.com/mansur54321/jetkvm-q1pro/releases/tag/v0.1.0-q1pro.20)
 
 ## Before you start
 
@@ -42,12 +42,12 @@ sudo apt-get install build-essential bison flex pkg-config perl curl zstd \
   python3 qemu-user squashfs-tools device-tree-compiler ca-certificates
 ```
 
-Download `jetkvm-q1pro-r4-install-kit.tar.gz` and `SHA256SUMS` from the release. Verify the archive's checksum before extracting it.
+Download `jetkvm-q1pro-r20-install-kit.tar.gz` and `SHA256SUMS` from the release. Verify the archive's checksum before extracting it.
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS
-tar -xzf jetkvm-q1pro-r4-install-kit.tar.gz
-cd jetkvm-q1pro-r4-install-kit
+tar -xzf jetkvm-q1pro-r20-install-kit.tar.gz
+cd jetkvm-q1pro-r20-install-kit
 ```
 
 Set `Q1_BACKUP` to the directory containing your two verified factory partition backups and their recorded checksums.
@@ -67,6 +67,7 @@ python3 tools/q1pro-install/assemble.py \
   --busybox q1-build-inputs/bin/busybox-arm \
   --dropbear q1-build-inputs/bin/dropbearmulti-arm \
   --wifi q1-build-inputs/wifi \
+  --opus libopus.so.0 \
   --out q1-install
 ```
 
@@ -74,7 +75,7 @@ Use the SHA-256 you recorded when you checked the two boot partition reads. The 
 
 | File in `q1-install/` | Purpose |
 | --- | --- |
-| `jetkvm-q1pro-0.1.0-q1pro.4-linux-fullboot-sysupgrade.bin` | Install JetKVM from System Recovery Mode |
+| `jetkvm-q1pro-0.1.0-q1pro.20-linux-fullboot-sysupgrade.bin` | Install JetKVM from System Recovery Mode |
 | `fullboot-manifest.json` | Install image size and SHA-256 |
 | `factory-from-backup-linux-fullboot-sysupgrade.bin` | Restore factory software from your verified backup |
 | `factory-from-backup-fullboot-manifest.json` | Factory restoration image size and SHA-256 |
@@ -101,7 +102,7 @@ Open **Settings → Network** to set up Wi-Fi or import a dedicated WireGuard cl
 
 Use **Virtual Media → Download from URL** to save a small ISO to the Q1 and then mount it as **CD/DVD**. For example, the tested [netboot.xyz ISO](https://boot.netboot.xyz/ipxe/netboot.xyz.iso) fits in the built-in storage. The computer being booted needs its own connection to the relevant boot server.
 
-## Update an existing R3 or R4 without clearing settings
+## Update an existing R3–R19 install without clearing settings
 
 Use the maintenance path with the exact image already installed and a working administrative shell on the Q1. Back up the settings off-device first. The updater verifies the board, the current system volume and both signed packages before it accepts an activation request.
 
