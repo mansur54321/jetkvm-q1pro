@@ -59,7 +59,7 @@ var touchscreenReportDesc = []byte{
 	0x75, 0x10, //     Report Size (16)
 	0x95, 0x02, //     Report Count (2)
 	0x81, 0x02, //     Input (Data, Var, Abs)
-	0xC0, //   End Collection (Logical)
+	0xC0,       //   End Collection (Logical)
 	0x05, 0x0D, //   Usage Page (Digitizer)
 	0x09, 0x54, //   Usage (Contact Count)
 	0x15, 0x00, //   Logical Minimum (0)

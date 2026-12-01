@@ -80,16 +80,16 @@ type UsbGadget struct {
 	// nil uses os.OpenFile; overridden by lifecycle tests without device access.
 	hidOpenFile func(string, int, os.FileMode) (*os.File, error)
 
-	keyboardHidFile *os.File
-	keyboardLock    sync.Mutex
-	wakeHidFile     *os.File
-	wakeHidLock     sync.Mutex
-	absMouseHidFile *os.File
-	absMouseLock    sync.Mutex
-	absMousePressed bool
-	absMouseButtons uint8
-	absMouseX       int
-	absMouseY       int
+	keyboardHidFile    *os.File
+	keyboardLock       sync.Mutex
+	wakeHidFile        *os.File
+	wakeHidLock        sync.Mutex
+	absMouseHidFile    *os.File
+	absMouseLock       sync.Mutex
+	absMousePressed    bool
+	absMouseButtons    uint8
+	absMouseX          int
+	absMouseY          int
 	relMouseHidFile    *os.File
 	relMouseLock       sync.Mutex
 	relMouseButtons    uint8

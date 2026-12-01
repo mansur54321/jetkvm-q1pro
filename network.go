@@ -25,10 +25,10 @@ const (
 )
 
 var (
-	networkManager  *nmlite.NetworkManager
-	publicIPState   *myip.PublicIPState
-	uplinkSigMu     sync.Mutex
-	lastUplinkSig   string
+	networkManager *nmlite.NetworkManager
+	publicIPState  *myip.PublicIPState
+	uplinkSigMu    sync.Mutex
+	lastUplinkSig  string
 )
 
 func currentUplinkSignature() string {
