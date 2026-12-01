@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 )
 
 const (
-	maxFrameSize                   = 1920 * 1080 / 2
+	maxFrameSize                   = 4 * 1024 * 1024
 	videoFrameHeaderSize           = 4 + 8
 	defaultMaxRestartAttempts uint = 5
 )
@@ -128,6 +129,9 @@ type NativeProxy struct {
 	nativeUnixSocket      string
 	videoStreamUnixSocket string
 	videoStreamListener   net.Listener
+	videoConnMu           sync.Mutex
+	videoStreamConn       net.Conn
+	videoConnGen          atomic.Uint64
 	binaryPath            string
 
 	startMu sync.Mutex // mutex for the start process (context and isStopped)
@@ -199,7 +203,18 @@ func (p *NativeProxy) startVideoStreamListener() error {
 			}
 
 			logger.Info().Msg("video stream socket accepted")
-			go p.handleVideoFrame(conn)
+			if uc, ok := conn.(*net.UnixConn); ok {
+				_ = uc.SetReadBuffer(131072)
+			}
+			gen := p.videoConnGen.Add(1)
+			p.videoConnMu.Lock()
+			oldConn := p.videoStreamConn
+			p.videoStreamConn = conn
+			p.videoConnMu.Unlock()
+			if oldConn != nil {
+				_ = oldConn.Close()
+			}
+			go p.handleVideoFrame(conn, gen)
 		}
 	}()
 
@@ -266,8 +281,100 @@ func (p *NativeProxy) toProcessCommand() (*cmdWrapper, error) {
 	return cmd, nil
 }
 
-func (p *NativeProxy) handleVideoFrame(conn net.Conn) {
-	defer conn.Close()
+const proxyVideoQueueDepth = 12
+
+type queuedProxyFrame struct {
+	buf []byte
+	pts time.Duration
+}
+
+func (p *NativeProxy) handleVideoFrame(conn net.Conn, gen uint64) {
+	defer func() {
+		p.videoConnMu.Lock()
+		if p.videoStreamConn == conn {
+			p.videoStreamConn = nil
+		}
+		p.videoConnMu.Unlock()
+		_ = conn.Close()
+	}()
+
+	// Decouple Unix socket reading from WebRTC WriteSample via a bounded 12-frame
+	// FIFO ring (~200 ms headroom at 60 fps). A single-slot or 4-slot buffer
+	// overflows on a ~70-100 ms IDR write over userspace WireGuard/Wi-Fi and
+	// triggers an endless 5 fps keyframe loop; 12 slots absorb IDR bursts cleanly.
+	var (
+		mu       sync.Mutex
+		queue    = make([]queuedProxyFrame, 0, proxyVideoQueueDepth)
+		dropped  = gen > 1
+		freeBufs [][]byte
+		notifyCh = make(chan struct{}, 1)
+		stopCh   = make(chan struct{})
+		doneCh   = make(chan struct{})
+	)
+	putBufLocked := func(b []byte) {
+		if b != nil && len(freeBufs) < proxyVideoQueueDepth+2 {
+			freeBufs = append(freeBufs, b[:0])
+		}
+	}
+	getBufLocked := func(n int) []byte {
+		if l := len(freeBufs); l > 0 {
+			b := freeBufs[l-1]
+			freeBufs = freeBufs[:l-1]
+			if cap(b) >= n {
+				return b[:n]
+			}
+		}
+		return make([]byte, n)
+	}
+
+	go func() {
+		defer close(doneCh)
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-notifyCh:
+			}
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				mu.Lock()
+				if len(queue) == 0 {
+					mu.Unlock()
+					break
+				}
+				item := queue[0]
+				copy(queue, queue[1:])
+				queue = queue[:len(queue)-1]
+				wasDropped := dropped
+				dropped = false
+				mu.Unlock()
+
+				if p.videoConnGen.Load() != gen {
+					mu.Lock()
+					putBufLocked(item.buf)
+					mu.Unlock()
+					return
+				}
+				if wasDropped {
+					// Signal discontinuity downstream so dependent P-frames wait for a fresh IDR.
+					p.options.OnVideoFrameReceived(nil, 0)
+				}
+				p.options.OnVideoFrameReceived(item.buf, item.pts)
+
+				mu.Lock()
+				putBufLocked(item.buf)
+				mu.Unlock()
+			}
+		}
+	}()
+	defer func() {
+		close(stopCh)
+		<-doneCh
+	}()
 
 	inboundPacket := make([]byte, maxFrameSize)
 	var header [videoFrameHeaderSize]byte
@@ -296,7 +403,24 @@ func (p *NativeProxy) handleVideoFrame(conn net.Conn) {
 			break
 		}
 
-		p.options.OnVideoFrameReceived(inboundPacket[:frameSize], pts)
+		mu.Lock()
+		if len(queue) >= proxyVideoQueueDepth {
+			// Real network/SRTP stall (>8 frames = >133 ms): flush stale queue and resync.
+			for _, old := range queue {
+				putBufLocked(old.buf)
+			}
+			queue = queue[:0]
+			dropped = true
+		}
+		dst := getBufLocked(int(frameSize))
+		copy(dst, inboundPacket[:frameSize])
+		queue = append(queue, queuedProxyFrame{buf: dst, pts: pts})
+		mu.Unlock()
+
+		select {
+		case notifyCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -603,6 +727,12 @@ func (p *NativeProxy) VideoStop() error {
 func (p *NativeProxy) VideoStart() error {
 	return nativeProxyClientExecWithoutArgument(p, func(client *GRPCClient) error {
 		return client.VideoStart()
+	})
+}
+
+func (p *NativeProxy) VideoRequestKeyframe() error {
+	return nativeProxyClientExecWithoutArgument(p, func(client *GRPCClient) error {
+		return client.VideoRequestKeyframe()
 	})
 }
 

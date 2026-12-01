@@ -37,6 +37,13 @@ func NewFactory() *Factory {
 	return &Factory{MinDelay10ms: 0, MaxDelay10ms: 0}
 }
 
+func NewFactoryWithBounds(minDelay10ms, maxDelay10ms uint16) *Factory {
+	if maxDelay10ms < minDelay10ms {
+		maxDelay10ms = minDelay10ms
+	}
+	return &Factory{MinDelay10ms: minDelay10ms, MaxDelay10ms: maxDelay10ms}
+}
+
 func (f *Factory) NewInterceptor(_ string) (interceptor.Interceptor, error) {
 	return &playoutDelayInterceptor{
 		minDelay10ms: f.MinDelay10ms,
@@ -57,7 +64,10 @@ func (i *playoutDelayInterceptor) BindLocalStream(
 	var extID uint8
 	for _, ext := range info.RTPHeaderExtensions {
 		if ext.URI == URI {
-			extID = uint8(ext.ID) //nolint:gosec // SDP IDs are 1..14
+			// RFC 8285 one-byte header extensions only support IDs 1..14.
+			if ext.ID >= 1 && ext.ID <= 14 {
+				extID = uint8(ext.ID)
+			}
 			break
 		}
 	}
@@ -71,9 +81,8 @@ func (i *playoutDelayInterceptor) BindLocalStream(
 		rtpPayload []byte,
 		attributes interceptor.Attributes,
 	) (int, error) {
-		if err := header.SetExtension(extID, payload); err != nil {
-			return 0, err
-		}
+		// Playout delay is an optional hint; never drop video packets if setting it fails.
+		_ = header.SetExtension(extID, payload)
 		return writer.Write(header, rtpPayload, attributes)
 	})
 }

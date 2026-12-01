@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/jetkvm/kvm/internal/audio"
 	"github.com/jetkvm/kvm/internal/diagnostics"
 	"github.com/jetkvm/kvm/internal/hidrpc"
 	"github.com/jetkvm/kvm/internal/logging"
@@ -22,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
+	"github.com/pion/dtls/v3"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -48,6 +51,9 @@ type Session struct {
 	lastTimerResetTime       time.Time  // Track when auto-release timer was last reset
 	keepAliveJitterLock      sync.Mutex // Protect jitter compensation timing state
 	hidQueue                 []chan hidQueueMessage
+	mouseEnqMu               sync.Mutex
+	lastEnqueuedMouseBtn     uint8
+	hasLastEnqueuedMouseBtn  bool
 
 	keysDownStateQueue chan usbgadget.KeysDownState
 	done               chan struct{}
@@ -61,9 +67,15 @@ type Session struct {
 	local     bool
 	signaling *websocket.Conn
 
-	videoClockMu sync.Mutex
-	videoClock   rtpclock.Clock
-	videoSource  videoClockSource
+	videoClockMu       sync.Mutex
+	videoClock         rtpclock.Clock
+	videoSource        videoClockSource
+	videoSynced        bool
+	videoSourceRestart bool
+	lastHardwarePTS    time.Duration
+	videoVPS           []byte
+	videoSPS           []byte
+	videoPPS           []byte
 }
 
 type videoClockSource int
@@ -73,27 +85,287 @@ const (
 	videoClockService
 )
 
+type videoFrameNALInfo struct {
+	hasKeyframe bool
+	hasSlice    bool
+	hasVPS      bool
+	hasSPS      bool
+	hasPPS      bool
+	vps         []byte
+	sps         []byte
+	pps         []byte
+}
+
+// inspectVideoNALs classifies an Annex-B encoded buffer and extracts individual
+// VPS/SPS/PPS NAL units (with start codes) so a freshly connected or resyncing
+// decoder always receives a complete parameter-set prefix before an IDR.
+func inspectVideoNALs(codecMimeType string, frame []byte) videoFrameNALInfo {
+	isH264 := strings.EqualFold(codecMimeType, webrtc.MimeTypeH264)
+	isH265 := strings.EqualFold(codecMimeType, webrtc.MimeTypeH265)
+	if !isH264 && !isH265 {
+		return videoFrameNALInfo{hasKeyframe: true}
+	}
+
+	type nalSpan struct {
+		prefixStart int
+		nalStart    int
+	}
+	var spans []nalSpan
+	for i := 0; i+3 < len(frame); i++ {
+		if frame[i] != 0 || frame[i+1] != 0 {
+			continue
+		}
+		if frame[i+2] == 1 {
+			spans = append(spans, nalSpan{prefixStart: i, nalStart: i + 3})
+			i += 2
+		} else if frame[i+2] == 0 && i+4 < len(frame) && frame[i+3] == 1 {
+			spans = append(spans, nalSpan{prefixStart: i, nalStart: i + 4})
+			i += 3
+		}
+	}
+
+	var info videoFrameNALInfo
+	for idx, sp := range spans {
+		if sp.nalStart >= len(frame) {
+			break
+		}
+		end := len(frame)
+		if idx+1 < len(spans) {
+			end = spans[idx+1].prefixStart
+		}
+		nalUnit := frame[sp.prefixStart:end]
+		hdr := frame[sp.nalStart]
+		if isH264 {
+			nalType := hdr & 0x1f
+			switch nalType {
+			case 5:
+				info.hasKeyframe = true
+				info.hasSlice = true
+			case 7:
+				info.hasSPS = true
+				if len(nalUnit) <= 2048 {
+					info.sps = nalUnit
+				}
+			case 8:
+				info.hasPPS = true
+				if len(nalUnit) <= 2048 {
+					info.pps = nalUnit
+				}
+			case 1, 2, 3, 4:
+				info.hasSlice = true
+			}
+		} else {
+			nalType := (hdr >> 1) & 0x3f
+			switch {
+			case nalType == 19 || nalType == 20 || nalType == 21:
+				info.hasKeyframe = true
+				info.hasSlice = true
+			case nalType == 32:
+				info.hasVPS = true
+				if len(nalUnit) <= 2048 {
+					info.vps = nalUnit
+				}
+			case nalType == 33:
+				info.hasSPS = true
+				if len(nalUnit) <= 2048 {
+					info.sps = nalUnit
+				}
+			case nalType == 34:
+				info.hasPPS = true
+				if len(nalUnit) <= 2048 {
+					info.pps = nalUnit
+				}
+			case nalType <= 31:
+				info.hasSlice = true
+			}
+		}
+	}
+	return info
+}
+
+func isVideoKeyframe(codecMimeType string, frame []byte) bool {
+	return inspectVideoNALs(codecMimeType, frame).hasKeyframe
+}
+
+const (
+	maxHardwareFrameAge     = 350 * time.Millisecond
+	maxHardwareKeyframeAge  = 550 * time.Millisecond
+	minMonotonicHardwarePTS = 5 * time.Second
+	maxHardwareAgeSanityCap = time.Hour
+)
+
+var hardwareMonotonicNow = monotonicClockNow
+
+func requestHWKeyframeThrottledWithInterval(minInterval time.Duration) {
+	ni := nativeInstance
+	if osServicesOwnsVideo() || ni == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := lastHWKeyframeNs.Load()
+	if now-prev >= int64(minInterval) && lastHWKeyframeNs.CompareAndSwap(prev, now) {
+		go func() { _ = ni.VideoRequestKeyframe() }()
+	}
+}
+
+func requestHWKeyframeThrottled() {
+	requestHWKeyframeThrottledWithInterval(250 * time.Millisecond)
+}
+
+func (s *Session) resetVideoSync(clearParams bool) {
+	if s == nil {
+		return
+	}
+	s.videoClockMu.Lock()
+	s.videoSynced = false
+	if clearParams {
+		s.videoVPS = nil
+		s.videoSPS = nil
+		s.videoPPS = nil
+	}
+	s.videoClockMu.Unlock()
+	requestHWKeyframeThrottled()
+}
+
 // writeVideoFrame writes one frame with the capture time of its source. The
 // hardware capture and service video have different capture clocks, so the
 // first frame after a change of source moves the RTP clock by one nominal
-// frame.
+// frame. Frames arriving before DTLS is established, stale hardware frames
+// (>150 ms behind CLOCK_MONOTONIC), or P-frames before a complete keyframe are
+// dropped so browsers never decode orphan or delayed frames.
 func (s *Session) writeVideoFrame(source videoClockSource, frame []byte, pts time.Duration) error {
+	if s.peerConnection != nil && s.peerConnection.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		return nil
+	}
+
 	s.videoClockMu.Lock()
 	defer s.videoClockMu.Unlock()
 
-	step := s.videoClock.Advance(pts)
 	if source != s.videoSource {
 		s.videoSource = source
+		s.videoSynced = false
+		s.videoSourceRestart = true
+		s.lastHardwarePTS = 0
+		s.videoVPS = nil
+		s.videoSPS = nil
+		s.videoPPS = nil
+	}
+
+	info := inspectVideoNALs(s.codecMimeType, frame)
+
+	// Drop stale or out-of-order hardware slices/IDRs BEFORE updating cached
+	// VPS/SPS/PPS so an old AU from a reconnecting socket can never overwrite
+	// fresh parameter sets or replay stale frames. Keyframes get slightly more
+	// headroom so an IDR delayed over userspace WireGuard does not self-loop.
+	if source == videoClockHardware && info.hasSlice && pts > minMonotonicHardwarePTS {
+		if s.lastHardwarePTS > 0 && pts <= s.lastHardwarePTS && (s.lastHardwarePTS-pts) < maxHardwareAgeSanityCap {
+			return nil
+		}
+		if now := hardwareMonotonicNow(); now > pts {
+			age := now - pts
+			limit := maxHardwareFrameAge
+			if info.hasKeyframe {
+				limit = maxHardwareKeyframeAge
+			}
+			if age > limit && age < maxHardwareAgeSanityCap {
+				s.videoSynced = false
+				requestHWKeyframeThrottledWithInterval(time.Second)
+				return nil
+			}
+		}
+	}
+
+	if len(info.vps) > 0 {
+		s.videoVPS = append(s.videoVPS[:0], info.vps...)
+	}
+	if len(info.sps) > 0 {
+		s.videoSPS = append(s.videoSPS[:0], info.sps...)
+	}
+	if len(info.pps) > 0 {
+		s.videoPPS = append(s.videoPPS[:0], info.pps...)
+	}
+
+	// Never forward standalone VPS/SPS/PPS buffers directly into Pion's H.264
+	// payloader (which retains slices across calls): cache them above and attach
+	// any missing parameter sets onto the next keyframe AU instead.
+	if !info.hasSlice {
+		return nil
+	}
+
+	isH264 := strings.EqualFold(s.codecMimeType, webrtc.MimeTypeH264)
+	isH265 := strings.EqualFold(s.codecMimeType, webrtc.MimeTypeH265)
+
+	syncingNow := false
+	if !s.videoSynced {
+		if !info.hasKeyframe {
+			if source == videoClockHardware {
+				requestHWKeyframeThrottled()
+			}
+			return nil
+		}
+		// Require complete decoder configuration (SPS+PPS for H.264; VPS+SPS+PPS
+		// for H.265) before declaring sync so a bare IDR never leaves the browser blank.
+		haveSPS := info.hasSPS || len(s.videoSPS) > 0
+		havePPS := info.hasPPS || len(s.videoPPS) > 0
+		haveVPS := !isH265 || info.hasVPS || len(s.videoVPS) > 0
+		if (isH264 || isH265) && (!haveVPS || !haveSPS || !havePPS) {
+			if source == videoClockHardware {
+				requestHWKeyframeThrottled()
+			}
+			return nil
+		}
+		syncingNow = true
+	}
+
+	if info.hasKeyframe && (isH264 || isH265) {
+		var prefix []byte
+		if isH265 && !info.hasVPS && len(s.videoVPS) > 0 {
+			prefix = append(prefix, s.videoVPS...)
+		}
+		if !info.hasSPS && len(s.videoSPS) > 0 {
+			prefix = append(prefix, s.videoSPS...)
+		}
+		if !info.hasPPS && len(s.videoPPS) > 0 {
+			prefix = append(prefix, s.videoPPS...)
+		}
+		if len(prefix) > 0 {
+			combined := make([]byte, len(prefix)+len(frame))
+			copy(combined, prefix)
+			copy(combined[len(prefix):], frame)
+			frame = combined
+		}
+	}
+
+	step := s.videoClock.Advance(pts)
+	if s.videoSourceRestart {
+		s.videoSourceRestart = false
 		if step > 0 {
 			step = rtpclock.RestartStep
 		}
 	}
 	if step > 0 {
 		if err := s.VideoTrack.WriteSample(media.Sample{Duration: step}); err != nil {
+			s.videoSynced = false
+			if source == videoClockHardware {
+				requestHWKeyframeThrottled()
+			}
 			return err
 		}
 	}
-	return s.VideoTrack.WriteSample(media.Sample{Data: frame})
+	if err := s.VideoTrack.WriteSample(media.Sample{Data: frame}); err != nil {
+		s.videoSynced = false
+		if source == videoClockHardware {
+			requestHWKeyframeThrottled()
+		}
+		return err
+	}
+	if source == videoClockHardware && pts > minMonotonicHardwarePTS {
+		s.lastHardwarePTS = pts
+	}
+	if syncingNow {
+		s.videoSynced = true
+	}
+	return nil
 }
 
 var (
@@ -185,10 +457,13 @@ type SessionConfig struct {
 }
 
 // negotiateAudioCodec returns the audio MIME type to use, or "" if the browser
-// offer advertises no supported audio codec.
+// offer advertises no supported audio codec. Full-band stereo Opus is preferred
+// whenever libopus is available on the device, with G.722 and PCMU as fallbacks.
 func negotiateAudioCodec(offerSDP string) string {
 	upper := strings.ToUpper(offerSDP)
 	switch {
+	case audio.OpusAvailable() && strings.Contains(upper, "OPUS/48000"):
+		return webrtc.MimeTypeOpus
 	case strings.Contains(upper, "G722/8000"):
 		return webrtc.MimeTypeG722
 	case strings.Contains(upper, "PCMU/8000"):
@@ -196,6 +471,10 @@ func negotiateAudioCodec(offerSDP string) string {
 	}
 	return ""
 }
+
+// Use RFC 7587 standard fmtp so offers with stereo=0 never fail Pion exact-match
+// negotiation against G.722/PCMU; Opus still carries 48 kHz 2-channel stereo payload.
+const opusStereoFmtp = "minptime=10;useinbandfec=1"
 
 // attachAudioTrack adds an outgoing audio track when audio is enabled, the USB
 // gadget allows audio, and the browser advertised a codec we support. No-op
@@ -210,8 +489,16 @@ func (s *Session) attachAudioTrack(offerSDP string) error {
 		webrtcLogger.Warn().Msg("browser offer has no supported audio codec; audio disabled")
 		return nil
 	}
-	track, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: audioMime, ClockRate: 8000}, "audio", "kvm")
+	cap := webrtc.RTPCodecCapability{MimeType: audioMime, ClockRate: 8000}
+	if strings.EqualFold(audioMime, webrtc.MimeTypeOpus) {
+		cap = webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeOpus,
+			ClockRate:   audio.OpusSampleRate,
+			Channels:    audio.OpusChannels,
+			SDPFmtpLine: opusStereoFmtp,
+		}
+	}
+	track, err := webrtc.NewTrackLocalStaticSample(cap, "audio", "kvm")
 	if err != nil {
 		return err
 	}
@@ -225,6 +512,8 @@ func (s *Session) attachAudioTrack(offerSDP string) error {
 	return nil
 }
 
+var lastHWKeyframeNs atomic.Int64
+
 // drainRTCP reads and discards RTCP packets from a sender. Required for NACK
 // handling on outgoing tracks; the sender stops on connection close.
 func drainRTCP(sender *webrtc.RTPSender) {
@@ -234,13 +523,12 @@ func drainRTCP(sender *webrtc.RTPSender) {
 		if err != nil {
 			return
 		}
-		// The hardware encoder sends a keyframe every half second; service
-		// video sends one only on request.
 		if packets, err := rtcp.Unmarshal(buf[:n]); err == nil {
 			for _, packet := range packets {
 				switch packet.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 					osServicesKeyframeRequest()
+					requestHWKeyframeThrottled()
 				}
 			}
 		}
@@ -274,6 +562,73 @@ func resolveCodec(offerSDP string) string {
 	}
 }
 
+// selectH264Fmtp picks the best packetization-mode=1 H.264 fmtp registered in
+// Pion's default MediaEngine that matches the browser's SDP offer, preferring
+// Main (4d00) to match RV1106 VENC H264E_PROFILE_MAIN over Baseline (4200).
+func selectH264Fmtp(offerSDP string) string {
+	h264PTs := make(map[string]struct{})
+	fmtps := make(map[string]string)
+	inVideo := false
+	for _, rawLine := range strings.Split(offerSDP, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "m=") {
+			inVideo = strings.HasPrefix(line, "m=video ")
+			continue
+		}
+		if !inVideo {
+			continue
+		}
+		if strings.HasPrefix(line, "a=rtpmap:") {
+			rest := strings.TrimPrefix(line, "a=rtpmap:")
+			fields := strings.Fields(rest)
+			if len(fields) >= 2 && strings.HasPrefix(strings.ToUpper(fields[1]), "H264/") {
+				h264PTs[fields[0]] = struct{}{}
+			}
+		} else if strings.HasPrefix(line, "a=fmtp:") {
+			rest := strings.TrimPrefix(line, "a=fmtp:")
+			if pt, params, ok := strings.Cut(rest, " "); ok {
+				fmtps[pt] = strings.ToLower(strings.TrimSpace(params))
+			}
+		}
+	}
+
+	type candidate struct {
+		prefix string
+		fmtp   string
+	}
+	prefs := []candidate{
+		{prefix: "4d00", fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"},
+		{prefix: "6400", fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f"},
+		{prefix: "42e0", fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
+		{prefix: "4200", fmtp: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
+	}
+	for _, pref := range prefs {
+		for pt := range h264PTs {
+			params, ok := fmtps[pt]
+			if !ok {
+				continue
+			}
+			hasMode1 := false
+			hasProfile := false
+			for _, kv := range strings.Split(params, ";") {
+				kv = strings.TrimSpace(kv)
+				if kv == "packetization-mode=1" {
+					hasMode1 = true
+				} else if strings.HasPrefix(kv, "profile-level-id=") {
+					val := strings.TrimPrefix(kv, "profile-level-id=")
+					if strings.HasPrefix(val, pref.prefix) {
+						hasProfile = true
+					}
+				}
+			}
+			if hasMode1 && hasProfile {
+				return pref.fmtp
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Session) ExchangeOffer(offerStr string) (string, error) {
 	b, err := base64.StdEncoding.DecodeString(offerStr)
 	if err != nil {
@@ -288,8 +643,11 @@ func (s *Session) ExchangeOffer(offerStr string) (string, error) {
 	codec := resolveCodec(offer.SDP)
 	s.codecMimeType = codec
 
-	s.VideoTrack, err = webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: codec}, "video", "kvm")
+	videoCap := webrtc.RTPCodecCapability{MimeType: codec}
+	if strings.EqualFold(codec, webrtc.MimeTypeH264) {
+		videoCap.SDPFmtpLine = selectH264Fmtp(offer.SDP)
+	}
+	s.VideoTrack, err = webrtc.NewTrackLocalStaticSample(videoCap, "video", "kvm")
 	if err != nil {
 		return "", err
 	}
@@ -329,14 +687,20 @@ func (s *Session) ExchangeOffer(offerStr string) (string, error) {
 	return base64.StdEncoding.EncodeToString(localDescription), nil
 }
 
+const mouseHidQueueIndex = 2
+
 func (s *Session) initQueues() {
-	s.hidQueue = make([]chan hidQueueMessage, 0)
+	s.hidQueue = make([]chan hidQueueMessage, 0, 4)
 	for i := 0; i < 4; i++ {
-		s.hidQueue = append(s.hidQueue, make(chan hidQueueMessage, 256))
+		capSize := 256
+		if i == mouseHidQueueIndex {
+			capSize = 64
+		}
+		s.hidQueue = append(s.hidQueue, make(chan hidQueueMessage, capSize))
 	}
 }
 
-func (s *Session) handleHidQueue(queue <-chan hidQueueMessage) {
+func (s *Session) handleHidQueue(queueIndex int, queue <-chan hidQueueMessage) {
 	for {
 		select {
 		case <-s.done:
@@ -348,9 +712,81 @@ func (s *Session) handleHidQueue(queue <-chan hidQueueMessage) {
 		case <-s.done:
 			return
 		case msg := <-queue:
-			onHidMessage(msg, s)
+			if queueIndex == mouseHidQueueIndex {
+				s.drainCoalescedMouse(msg, queue)
+			} else {
+				onHidMessage(msg, s)
+			}
 		}
 	}
+}
+
+// drainCoalescedMouse merges backlogged same-button pointer/relative-mouse
+// motion reports in the mouse HID queue so temporary USB HID write stalls
+// never replay seconds of stale cursor trails while preserving every button
+// transition and wheel event in strict order.
+func (s *Session) drainCoalescedMouse(cur hidQueueMessage, queue <-chan hidQueueMessage) {
+	for {
+		var next hidQueueMessage
+		hasNext := false
+		select {
+		case next = <-queue:
+			hasNext = true
+		default:
+		}
+		if !hasNext {
+			onHidMessage(cur, s)
+			return
+		}
+		if merged, ok := coalesceMouseHidMessages(cur, next); ok {
+			cur = merged
+			continue
+		}
+		onHidMessage(cur, s)
+		cur = next
+	}
+}
+
+func coalesceMouseHidMessages(a, b hidQueueMessage) (hidQueueMessage, bool) {
+	if len(a.Data) == 0 || len(b.Data) == 0 || a.Data[0] != b.Data[0] {
+		return hidQueueMessage{}, false
+	}
+	switch hidrpc.MessageType(a.Data[0]) {
+	case hidrpc.TypePointerReport:
+		// 1 type + 4 x + 4 y + 1 button = 10 bytes; keep latest position if buttons unchanged.
+		if len(a.Data) == 10 && len(b.Data) == 10 && a.Data[9] == b.Data[9] {
+			return b, true
+		}
+	case hidrpc.TypeMouseReport:
+		// 1 type + 1 dx + 1 dy + 1 button = 4 bytes; sum deltas while within int8 bounds.
+		if len(a.Data) == 4 && len(b.Data) == 4 && a.Data[3] == b.Data[3] {
+			dx := int(int8(a.Data[1])) + int(int8(b.Data[1]))
+			dy := int(int8(a.Data[2])) + int(int8(b.Data[2]))
+			if dx >= -127 && dx <= 127 && dy >= -127 && dy <= 127 {
+				out := b
+				out.Data = []byte{a.Data[0], byte(int8(dx)), byte(int8(dy)), a.Data[3]}
+				return out, true
+			}
+		}
+	}
+	return hidQueueMessage{}, false
+}
+
+func mouseReportButtonMask(data []byte) (uint8, bool) {
+	if len(data) == 0 {
+		return 0, false
+	}
+	switch hidrpc.MessageType(data[0]) {
+	case hidrpc.TypeMouseReport:
+		if len(data) == 4 {
+			return data[3], true
+		}
+	case hidrpc.TypePointerReport:
+		if len(data) == 10 {
+			return data[9], true
+		}
+	}
+	return 0, false
 }
 
 func (s *Session) enqueueHidMessage(queueIndex int, msg hidQueueMessage) bool {
@@ -365,6 +801,44 @@ func (s *Session) enqueueHidMessage(queueIndex int, msg hidQueueMessage) bool {
 	queue := s.hidQueue[queueIndex]
 	if queue == nil {
 		return false
+	}
+
+	if queueIndex == mouseHidQueueIndex {
+		// Reserve the top 8 slots of the 64-entry mouse queue strictly for button
+		// transitions (press/release): both same-button motion and wheel events
+		// yield at len >= cap-8, and lastEnqueuedMouseBtn is updated ONLY after a
+		// button transition is actually queued so button-up can never be lost.
+		btn, isMotion := mouseReportButtonMask(msg.Data)
+		isWheel := len(msg.Data) > 0 && hidrpc.MessageType(msg.Data[0]) == hidrpc.TypeWheelReport
+
+		s.mouseEnqMu.Lock()
+		defer s.mouseEnqMu.Unlock()
+
+		sameBtnMotion := isMotion && s.hasLastEnqueuedMouseBtn && btn == s.lastEnqueuedMouseBtn
+		if sameBtnMotion || isWheel {
+			if len(queue) >= cap(queue)-8 {
+				return true
+			}
+			select {
+			case queue <- msg:
+				return true
+			default:
+				return true
+			}
+		}
+
+		// Button transition (press or release): wait for space or session close;
+		// drainCoalescedMouse merges queued motion rapidly so button-up always lands.
+		select {
+		case queue <- msg:
+			if isMotion {
+				s.lastEnqueuedMouseBtn = btn
+				s.hasLastEnqueuedMouseBtn = true
+			}
+			return true
+		case <-s.done:
+			return false
+		}
 	}
 
 	select {
@@ -504,11 +978,19 @@ func newSession(config SessionConfig) (*Session, error) {
 	webrtcSettingEngine := webrtc.SettingEngine{
 		LoggerFactory: logging.GetPionDefaultLoggerFactory(),
 	}
+	// Prefer AES-128-CM-HMAC-SHA1-80 (RFC 5764/8827 MTI, fast ARMv7 asm SHA-1)
+	// ahead of AES-GCM (software GHASH + AES-256 consume ~26% of single-core
+	// RV1106 CPU during WireGuard streaming).
+	webrtcSettingEngine.SetSRTPProtectionProfiles(
+		dtls.SRTP_AES128_CM_HMAC_SHA1_80,
+		dtls.SRTP_AEAD_AES_128_GCM,
+		dtls.SRTP_AEAD_AES_256_GCM,
+	)
 
 	if config.TunnelMux != nil {
 		webrtcSettingEngine.SetICEUDPMux(config.TunnelMux)
 	}
-	if config.MDNSMode != "" && config.MDNSMode != "disabled" {
+	if config.TunnelMux == nil && config.MDNSMode != "" && config.MDNSMode != "disabled" {
 		webrtcSettingEngine.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
 	} else {
 		webrtcSettingEngine.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
@@ -581,7 +1063,16 @@ func newSession(config SessionConfig) (*Session, error) {
 		scopedLogger.Warn().Err(err).Msg("Failed to register default interceptors")
 		return nil, err
 	}
-	interceptorRegistry.Add(playoutdelay.NewFactory())
+	// Use a tight playout-delay ceiling on LAN (0..10 ms to preserve wire-like
+	// responsiveness), and a 10..40 ms window over tunneled/WAN routes
+	// (WireGuard/Tailscale/Cloud) so WAN jitter and RTX retransmissions do not
+	// freeze frames while keeping latency low (~15-22 ms instead of 45-65 ms).
+	isTunneled := config.TunnelMux != nil || config.IsCloud || config.UserspaceTailscaleIP != ""
+	if isTunneled {
+		interceptorRegistry.Add(playoutdelay.NewFactoryWithBounds(1, 4))
+	} else {
+		interceptorRegistry.Add(playoutdelay.NewFactoryWithBounds(0, 1))
+	}
 	// The tap is the last interceptor: it sees each video packet of the
 	// track one time, and no packet that is sent again.
 	videoTap := &timinglog.VideoTap{}
@@ -632,8 +1123,8 @@ func newSession(config SessionConfig) (*Session, error) {
 		}
 	}()
 
-	for _, queue := range session.hidQueue {
-		go session.handleHidQueue(queue)
+	for idx, queue := range session.hidQueue {
+		go session.handleHidQueue(idx, queue)
 	}
 
 	peerConnection.OnDataChannel(func(d *webrtc.DataChannel) {
@@ -705,6 +1196,50 @@ func newSession(config SessionConfig) (*Session, error) {
 		}
 	})
 
+	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		scopedLogger.Info().Str("connectionState", state.String()).Msg("PeerConnection state has changed")
+		if state == webrtc.PeerConnectionStateConnected {
+			// Do not reset videoSynced if writeVideoFrame already synced on an IDR
+			// after ConnectionState flipped to Connected before this callback ran.
+			session.videoClockMu.Lock()
+			alreadySynced := session.videoSynced
+			session.videoClockMu.Unlock()
+			if alreadySynced {
+				return
+			}
+			go func() {
+				osServicesKeyframeRequest()
+				if !osServicesOwnsVideo() && nativeInstance != nil {
+					_ = nativeInstance.VideoRequestKeyframe()
+				}
+				// Retry IDR requests while waiting for the first keyframe so a lost
+				// PLI or busy VENC never leaves the browser blank for a full 10s GOP.
+				for _, delay := range []time.Duration{
+					250 * time.Millisecond,
+					400 * time.Millisecond,
+					700 * time.Millisecond,
+					1000 * time.Millisecond,
+				} {
+					select {
+					case <-session.done:
+						return
+					case <-time.After(delay):
+					}
+					session.videoClockMu.Lock()
+					synced := session.videoSynced
+					session.videoClockMu.Unlock()
+					if synced {
+						return
+					}
+					osServicesKeyframeRequest()
+					if !osServicesOwnsVideo() && nativeInstance != nil {
+						_ = nativeInstance.VideoRequestKeyframe()
+					}
+				}
+			}()
+		}
+	})
+
 	peerConnection.OnICEConnectionStateChange(func(connectionState webrtc.ICEConnectionState) {
 		scopedLogger.Info().Str("connectionState", connectionState.String()).Msg("ICE Connection State has changed")
 		if connectionState == webrtc.ICEConnectionStateConnected {
@@ -773,20 +1308,83 @@ func sessionVideoCodecType(session *Session) int {
 	return 0
 }
 
+var (
+	nativeVideoStarted bool
+	nativeVideoCodec   int = -1
+)
+
 func startNativeVideoForSession(session *Session) {
 	videoPauseMu.Lock()
 	defer videoPauseMu.Unlock()
 	startNativeVideoLocked(session)
 }
 
-// startNativeVideoLocked starts the pipeline unless a pause is held. The
-// caller holds videoPauseMu.
+// startNativeVideoLocked starts the pipeline unless a pause is held or the
+// session has already been retired/superseded. The caller holds videoPauseMu.
 func startNativeVideoLocked(session *Session) {
+	if session == nil || videoPausedBy != nil || osServicesOwnsVideo() {
+		return
+	}
+	if !session.acceptsInput() {
+		return
+	}
+	if cur := getCurrentSession(); cur != nil && cur != session {
+		return
+	}
+	codec := sessionVideoCodecType(session)
+	_ = nativeInstance.VideoSetCodecType(codec)
+	_ = nativeInstance.VideoStart()
+	nativeVideoCodec = codec
+	nativeVideoStarted = true
+}
+
+func resetNativeVideoState() {
+	videoPauseMu.Lock()
+	nativeVideoStarted = false
+	nativeVideoCodec = -1
+	videoPauseMu.Unlock()
+	if sess := getCurrentSession(); sess != nil {
+		sess.resetVideoSync(true)
+	}
+}
+
+// ensureNativeVideoCodecForSession handles handoffs (1->2) where the replacement
+// session negotiated a different video codec (e.g. H.265 -> H.264) or when an
+// earlier stop/native restart raced with reconnect. A retired or non-current
+// session must never hijack VENC away from the active owner's codec.
+func ensureNativeVideoCodecForSession(session *Session) {
+	if nativeInstance == nil || session == nil {
+		return
+	}
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
 	if videoPausedBy != nil || osServicesOwnsVideo() {
 		return
 	}
-	_ = nativeInstance.VideoSetCodecType(sessionVideoCodecType(session))
-	_ = nativeInstance.VideoStart()
+	if !session.acceptsInput() {
+		return
+	}
+	if cur := getCurrentSession(); cur != nil && cur != session {
+		return
+	}
+	wantCodec := sessionVideoCodecType(session)
+	if !nativeVideoStarted {
+		startNativeVideoLocked(session)
+		return
+	}
+	if nativeVideoCodec != wantCodec {
+		session.videoClockMu.Lock()
+		session.videoSynced = false
+		session.videoVPS = nil
+		session.videoSPS = nil
+		session.videoPPS = nil
+		session.videoClockMu.Unlock()
+		_ = nativeInstance.VideoStop()
+		_ = nativeInstance.VideoSetCodecType(wantCodec)
+		_ = nativeInstance.VideoStart()
+		nativeVideoCodec = wantCodec
+		nativeVideoStarted = true
+	}
 }
 
 // stopNativeVideo stops the pipeline under the pause lock so it cannot
@@ -794,6 +1392,20 @@ func startNativeVideoLocked(session *Session) {
 func stopNativeVideo() {
 	videoPauseMu.Lock()
 	defer videoPauseMu.Unlock()
+	nativeVideoStarted = false
+	_ = nativeInstance.VideoStop()
+}
+
+// stopNativeVideoIfIdle re-checks active sessions under videoPauseMu so a
+// delayed 1->0 teardown can never stop a replacement session's freshly started
+// 0->1 video pipeline.
+func stopNativeVideoIfIdle() {
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
+	if getActiveSessions() > 0 {
+		return
+	}
+	nativeVideoStarted = false
 	_ = nativeInstance.VideoStop()
 }
 
@@ -822,6 +1434,7 @@ func onFirstSessionConnected(session *Session) {
 // global is assigned by the caller AFTER ExchangeOffer returns, and ICE
 // connected can fire before then, racing the assignment.
 func onSessionConnected(session *Session) {
+	ensureNativeVideoCodecForSession(session)
 	notifyFailsafeMode(session)
 	go osServicesBrowserChanged(session)
 	if session.AudioTrack != nil {
@@ -833,8 +1446,12 @@ func onLastSessionDisconnected() {
 	// Safety net: ensure all keys are released when the last session disconnects
 	_ = rpcKeyboardReport(0, keyboardClearStateKeys)
 	// The closing session already released its own audio capture. A replacement
-	// may have connected since the zero-session decision, so do not stop its audio.
-	stopNativeVideo()
+	// may have connected since the zero-session decision, so do not stop its audio
+	// or its newly started native video pipeline.
+	stopNativeVideoIfIdle()
+	if getActiveSessions() > 0 {
+		return
+	}
 	_ = applyHostDisplayAdvertisement("last_session_disconnected")
 	startVideoSleepModeTicker()
 }

@@ -35,6 +35,10 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 		OnNativeRestart: func() {
 			configureDisplayOnNativeRestart()
 			_ = reapplyHostDisplayAdvertisement("native_restarted")
+			resetNativeVideoState()
+			if sess := getCurrentSession(); sess != nil {
+				ensureNativeVideoCodecForSession(sess)
+			}
 		},
 		OnVideoStateChange: func(state native.VideoState) {
 			lastVideoState = state
@@ -73,8 +77,12 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 			if osServicesOwnsVideo() {
 				return
 			}
-			session := currentSession
+			session := getCurrentSession()
 			if session == nil {
+				return
+			}
+			if len(frame) == 0 {
+				session.resetVideoSync(false)
 				return
 			}
 			if err := session.writeVideoFrame(videoClockHardware, frame, pts); err != nil {
@@ -82,12 +90,13 @@ func initNative(systemVersion *semver.Version, appVersion *semver.Version) {
 			}
 		},
 		GetSessionInfo: func() diagnostics.SessionInfo {
+			sess := getCurrentSession()
 			info := diagnostics.SessionInfo{
 				ActiveSessions:    getActiveSessions(),
-				HasCurrentSession: currentSession != nil,
+				HasCurrentSession: sess != nil,
 			}
-			if currentSession != nil {
-				sessionInfo := currentSession.GetDiagnosticsInfo()
+			if sess != nil {
+				sessionInfo := sess.GetDiagnosticsInfo()
 				info.ICEConnectionState = sessionInfo.ICEConnectionState
 				info.SignalingState = sessionInfo.SignalingState
 				info.ConnectionState = sessionInfo.ConnectionState

@@ -20,8 +20,12 @@ async function receive() {
   transceiver.setCodecPreferences(codecs);
 
   const audioReceiver = pc.addTransceiver("audio", { direction: "recvonly" });
-  audioReceiver.setCodecPreferences(RTCRtpReceiver.getCapabilities("audio").codecs
-    .filter(codec => codec.mimeType.toLowerCase() === "audio/g722"));
+  const audioCodecs = RTCRtpReceiver.getCapabilities("audio").codecs;
+  const preferredAudio = [
+    ...audioCodecs.filter(codec => codec.mimeType.toLowerCase() === "audio/opus"),
+    ...audioCodecs.filter(codec => codec.mimeType.toLowerCase() === "audio/g722"),
+  ];
+  audioReceiver.setCodecPreferences(preferredAudio);
   const audioContext = new AudioContext();
   const analyser = audioContext.createAnalyser();
   analyser.fftSize = 4096;

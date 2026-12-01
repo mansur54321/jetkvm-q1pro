@@ -16,6 +16,7 @@ type NativeInterface interface {
 	VideoLogStatus() (string, error)
 	VideoStop() error
 	VideoStart() error
+	VideoRequestKeyframe() error
 	GetLVGLVersion() (string, error)
 	DoNotUseThisIsForCrashTestingOnly()
 }

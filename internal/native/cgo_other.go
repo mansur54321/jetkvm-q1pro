@@ -96,6 +96,8 @@ func videoStart() {}
 
 func videoStop() {}
 
+func videoRequestKeyframe() {}
+
 func videoGetStreamingStatus() VideoStreamingStatus {
 	return VideoStreamingStatusInactive
 }

@@ -2,6 +2,7 @@ package native
 
 import (
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/sync"
@@ -26,6 +27,7 @@ type Native struct {
 	videoLock            sync.Mutex
 	screenLock           sync.Mutex
 	extraLock            sync.Mutex
+	activeCodecType      atomic.Int32
 }
 
 type NativeOptions struct {
@@ -123,6 +125,8 @@ func NewNative(opts NativeOptions) *Native {
 func (n *Native) Start() error {
 	// set up singleton
 	setInstance(n)
+	fn := n.onVideoFrameReceived
+	videoFrameDirect.Store(&fn)
 	if err := setUpNativeHandlers(); err != nil {
 		return err
 	}

@@ -62,4 +62,9 @@ void video_set_codec_type(int type);
  */
 int video_get_codec_type();
 
+/**
+ * @brief Request an immediate IDR keyframe from the active encoder.
+ */
+void video_request_keyframe();
+
 #endif //VIDEO_DAEMON_VIDEO_H

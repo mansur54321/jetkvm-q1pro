@@ -61,9 +61,15 @@ bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-pare
   --chdir "$work" --clearenv --setenv PATH "$PATH" --setenv HOME "$work/home" \
   --setenv Q1_AUDIO_RECOVERY "$recovery" --setenv ALSA_CONFIG_PATH "$work/asound.conf" --setenv XDG_RUNTIME_DIR "$work/runtime" --setenv Q1_WEB_TEST "$work" -- /bin/sh -ec '
     # Pion requires a non-loopback host candidate. Both peers share this namespace.
-    ip link add q1rtc0 type dummy
-    ip addr add 192.0.2.1/32 dev q1rtc0
-    ip link set q1rtc0 up
+    if ip link add q1rtc0 type dummy 2>/dev/null; then
+      ip addr add 192.0.2.1/32 dev q1rtc0
+      ip link set q1rtc0 up
+    else
+      ip link add q1rtc0 type veth peer name q1rtc1
+      ip addr add 192.0.2.1/32 dev q1rtc0
+      ip link set q1rtc0 up
+      ip link set q1rtc1 up
+    fi
     if [ "$Q1_AUDIO_RECOVERY" = 1 ]; then
       python3 -B "$Q1_WEB_TEST/clock_source.py" &
     else

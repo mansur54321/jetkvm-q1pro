@@ -1,10 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
+#include <stdlib.h>
 #include <time.h>
 #include <stdio.h>
 #include <rk_type.h>
 #include <rk_mpi_venc.h>
 #include <rk_mpi_sys.h>
+#include <rk_mpi_mmz.h>
 #include <string.h>
 #include <rk_debug.h>
 #include <malloc.h>
@@ -112,12 +114,48 @@ double calculate_bitrate(float bitrate_factor, int width, int height)
     int32_t bitrate = (int32_t)(base_bitrate * scale_factor);
 
     const int32_t min_bitrate = 200;
+    const int32_t max_bitrate_cap = 20000;
     if (bitrate < min_bitrate)
     {
         bitrate = min_bitrate;
     }
+    if (bitrate > max_bitrate_cap)
+    {
+        bitrate = max_bitrate_cap;
+    }
 
     return bitrate;
+}
+
+static void venc_target_bitrates(float factor, int width, int height, bool is_hevc, RK_U32 *avg_out, RK_U32 *max_out, RK_U32 *min_out)
+{
+    RK_U32 bitrate = (RK_U32)calculate_bitrate(factor, width, height);
+    RK_U32 max_bitrate;
+    if (use_q1_capture_pool)
+    {
+        // HEVC delivers equivalent visual sharpness at ~62% of AVC bitrate,
+        // keeping single-core RV1106 WireGuard/SRTP packet rate safely below
+        // CPU saturation during full-screen 60 fps scrolling.
+        if (is_hevc)
+        {
+            bitrate = (bitrate * 5U) / 8U;
+            if (bitrate < 200U)
+                bitrate = 200U;
+        }
+        max_bitrate = (bitrate * 4U) / 3U;
+    }
+    else
+    {
+        max_bitrate = (bitrate * 3U) / 2U;
+    }
+    if (max_bitrate < bitrate)
+        max_bitrate = bitrate;
+    RK_U32 min_bitrate = bitrate / 2U;
+    if (min_bitrate < 2U)
+        min_bitrate = 2U;
+    *avg_out = bitrate;
+    *max_out = max_bitrate;
+    *min_out = min_bitrate;
 }
 
 static bool is_hd_video(RK_U32 height)
@@ -169,17 +207,28 @@ static void configure_vui_video_signal(VENC_VUI_VIDEO_SIGNAL_S *video_signal, RK
     }
 }
 
-static void populate_venc_attr(VENC_CHN_ATTR_S *stAttr, RK_U32 bitrate, RK_U32 max_bitrate, RK_U32 width, RK_U32 height, RK_U32 stride_pixels, RK_U32 fps)
+static void populate_venc_attr(VENC_CHN_ATTR_S *stAttr, RK_U32 bitrate, RK_U32 max_bitrate, RK_U32 width, RK_U32 height, RK_U32 stride_pixels, RK_U32 vir_height, PIXEL_FORMAT_E pixel_format, RK_U32 fps)
 {
     memset(stAttr, 0, sizeof(VENC_CHN_ATTR_S));
 
     RK_U32 min_bitrate = bitrate / 2;
     if (min_bitrate < 2) min_bitrate = 2;
 
-    // GOP scales with framerate so IDR cadence stays ~0.5s regardless of source
-    // refresh — keeps WebRTC recovery latency bounded at 60 Hz and 120 Hz alike.
-    RK_U32 gop = fps > 0 ? fps / 2 : 30;
-    if (gop < 1) gop = 1;
+    // Connect-time IDR and RTCP PLI/FIR handle recovery on demand. On single-core
+    // RV1106, periodic IDRs over WireGuard/SRTP create multi-frame TX bursts, so
+    // keep periodic IDR cadence at ~20s on Q1 Pro.
+    RK_U32 gop;
+    if (use_q1_capture_pool) {
+        gop = fps > 0 ? fps * 20 : 600;
+        if (gop < 300) gop = 300;
+        if (gop > 1200) gop = 1200;
+    } else {
+        gop = fps > 0 ? fps * 2 : 60;
+        if (gop < 30) gop = 30;
+        if (gop > 120) gop = 120;
+    }
+
+    bool high_res = !q1_capture_timing_fits(width, height);
 
     if (codec_type == 1) {
         // H.265 (HEVC)
@@ -188,7 +237,7 @@ static void populate_venc_attr(VENC_CHN_ATTR_S *stAttr, RK_U32 bitrate, RK_U32 m
         stAttr->stRcAttr.stH265Vbr.u32MaxBitRate = max_bitrate;
         stAttr->stRcAttr.stH265Vbr.u32MinBitRate = min_bitrate;
         stAttr->stRcAttr.stH265Vbr.u32Gop = gop;
-        stAttr->stRcAttr.stH265Vbr.u32StatTime = 2;
+        stAttr->stRcAttr.stH265Vbr.u32StatTime = use_q1_capture_pool ? 1 : 2;
         stAttr->stRcAttr.stH265Vbr.u32SrcFrameRateNum = fps;
         stAttr->stRcAttr.stH265Vbr.u32SrcFrameRateDen = 1;
         stAttr->stRcAttr.stH265Vbr.fr32DstFrameRateNum = fps;
@@ -202,25 +251,147 @@ static void populate_venc_attr(VENC_CHN_ATTR_S *stAttr, RK_U32 bitrate, RK_U32 m
         stAttr->stRcAttr.stH264Vbr.u32MaxBitRate = max_bitrate;
         stAttr->stRcAttr.stH264Vbr.u32MinBitRate = min_bitrate;
         stAttr->stRcAttr.stH264Vbr.u32Gop = gop;
-        stAttr->stRcAttr.stH264Vbr.u32StatTime = 2;
+        stAttr->stRcAttr.stH264Vbr.u32StatTime = use_q1_capture_pool ? 1 : 2;
         stAttr->stRcAttr.stH264Vbr.u32SrcFrameRateNum = fps;
         stAttr->stRcAttr.stH264Vbr.u32SrcFrameRateDen = 1;
         stAttr->stRcAttr.stH264Vbr.fr32DstFrameRateNum = fps;
         stAttr->stRcAttr.stH264Vbr.fr32DstFrameRateDen = 1;
         stAttr->stVencAttr.enType = RK_VIDEO_ID_AVC;
-        stAttr->stVencAttr.u32Profile = H264E_PROFILE_HIGH;
+        // Match WebRTC Main profile (4d00xx) on Q1 Pro so browsers never decode
+        // a High bitstream against a Baseline/Main SDP negotiation.
+        stAttr->stVencAttr.u32Profile = use_q1_capture_pool ? H264E_PROFILE_MAIN : H264E_PROFILE_HIGH;
+        stAttr->stVencAttr.stAttrH264e.u32Level = high_res ? 51 : 42;
     }
 
-    stAttr->stVencAttr.enPixelFormat = RK_FMT_YUV422_YUYV;
+    stAttr->stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
+    stAttr->stGopAttr.u32MaxLtrCount = 0;
+
+    stAttr->stVencAttr.enPixelFormat = pixel_format;
+    stAttr->stVencAttr.u32MaxPicWidth = width;
+    stAttr->stVencAttr.u32MaxPicHeight = height;
     stAttr->stVencAttr.u32PicWidth = width;
     stAttr->stVencAttr.u32PicHeight = height;
     stAttr->stVencAttr.u32VirWidth = stride_pixels;
-    stAttr->stVencAttr.u32VirHeight = RK_ALIGN_16(height);
+    stAttr->stVencAttr.u32VirHeight = vir_height;
     if (use_q1_capture_pool)
         stAttr->stVencAttr.bByFrame = RK_TRUE;
-    stAttr->stVencAttr.u32StreamBufCnt = 3;
-    stAttr->stVencAttr.u32BufSize = width * height * 3 / 2;
+    stAttr->stVencAttr.u32StreamBufCnt = use_q1_capture_pool ? (high_res ? 1 : 2) : 3;
+    uint64_t stream_buf_size = (uint64_t)width * height * 3 / 2;
+    uint64_t stream_buf_cap = high_res ? (4U * 1024U * 1024U) : (512U * 1024U);
+    if (use_q1_capture_pool && stream_buf_size > stream_buf_cap)
+        stream_buf_size = stream_buf_cap;
+    else if (stream_buf_size > 4U * 1024U * 1024U)
+        stream_buf_size = 4U * 1024U * 1024U;
+    stAttr->stVencAttr.u32BufSize = (RK_U32)stream_buf_size;
     stAttr->stVencAttr.enMirror = MIRROR_NONE;
+}
+
+static void venc_configure_low_latency_rc(void)
+{
+    VENC_RC_PARAM_S stRcParam;
+    memset(&stRcParam, 0, sizeof(stRcParam));
+    RK_S32 ret = RK_MPI_VENC_GetRcParam(VENC_CHANNEL, &stRcParam);
+    if (ret != RK_SUCCESS)
+    {
+        log_warn("RK_MPI_VENC_GetRcParam failed: %#x", ret);
+        return;
+    }
+    RK_U32 min_iqp = 0, max_iqp = 0;
+    if (codec_type == 1)
+    {
+        stRcParam.stParamH265.s32MaxReEncodeTimes = 0;
+        if (use_q1_capture_pool)
+        {
+            if (stRcParam.stParamH265.u32MinQp < 22)
+                stRcParam.stParamH265.u32MinQp = 22;
+            if (stRcParam.stParamH265.u32MaxQp == 0 || stRcParam.stParamH265.u32MaxQp < stRcParam.stParamH265.u32MinQp)
+                stRcParam.stParamH265.u32MaxQp = 51;
+            if (stRcParam.stParamH265.u32FrmMinQp < 28)
+                stRcParam.stParamH265.u32FrmMinQp = 28;
+            if (stRcParam.stParamH265.u32FrmMinQp < stRcParam.stParamH265.u32MinQp)
+                stRcParam.stParamH265.u32FrmMinQp = stRcParam.stParamH265.u32MinQp;
+            if (stRcParam.stParamH265.u32FrmMaxQp < 46)
+                stRcParam.stParamH265.u32FrmMaxQp = 46;
+            if (stRcParam.stParamH265.u32FrmMaxQp > stRcParam.stParamH265.u32MaxQp)
+                stRcParam.stParamH265.u32FrmMaxQp = stRcParam.stParamH265.u32MaxQp;
+            if (stRcParam.stParamH265.u32MinIQp < 34)
+                stRcParam.stParamH265.u32MinIQp = 34;
+            if (stRcParam.stParamH265.u32MaxIQp == 0 || stRcParam.stParamH265.u32MaxIQp < stRcParam.stParamH265.u32MinIQp)
+                stRcParam.stParamH265.u32MaxIQp = 48;
+            if (stRcParam.stParamH265.u32FrmMinIQp < 34)
+                stRcParam.stParamH265.u32FrmMinIQp = 34;
+            if (stRcParam.stParamH265.u32FrmMaxIQp == 0 || stRcParam.stParamH265.u32FrmMaxIQp < stRcParam.stParamH265.u32FrmMinIQp)
+                stRcParam.stParamH265.u32FrmMaxIQp = 48;
+            stRcParam.stParamH265.s32DeltIpQp = 6;
+            min_iqp = stRcParam.stParamH265.u32MinIQp;
+            max_iqp = stRcParam.stParamH265.u32MaxIQp;
+        }
+    }
+    else
+    {
+        stRcParam.stParamH264.s32MaxReEncodeTimes = 0;
+        if (use_q1_capture_pool)
+        {
+            if (stRcParam.stParamH264.u32MinQp < 22)
+                stRcParam.stParamH264.u32MinQp = 22;
+            if (stRcParam.stParamH264.u32MaxQp == 0 || stRcParam.stParamH264.u32MaxQp < stRcParam.stParamH264.u32MinQp)
+                stRcParam.stParamH264.u32MaxQp = 51;
+            if (stRcParam.stParamH264.u32FrmMinQp < 28)
+                stRcParam.stParamH264.u32FrmMinQp = 28;
+            if (stRcParam.stParamH264.u32FrmMinQp < stRcParam.stParamH264.u32MinQp)
+                stRcParam.stParamH264.u32FrmMinQp = stRcParam.stParamH264.u32MinQp;
+            if (stRcParam.stParamH264.u32FrmMaxQp < 46)
+                stRcParam.stParamH264.u32FrmMaxQp = 46;
+            if (stRcParam.stParamH264.u32FrmMaxQp > stRcParam.stParamH264.u32MaxQp)
+                stRcParam.stParamH264.u32FrmMaxQp = stRcParam.stParamH264.u32MaxQp;
+            if (stRcParam.stParamH264.u32MinIQp < 34)
+                stRcParam.stParamH264.u32MinIQp = 34;
+            if (stRcParam.stParamH264.u32MaxIQp == 0 || stRcParam.stParamH264.u32MaxIQp < stRcParam.stParamH264.u32MinIQp)
+                stRcParam.stParamH264.u32MaxIQp = 48;
+            if (stRcParam.stParamH264.u32FrmMinIQp < 34)
+                stRcParam.stParamH264.u32FrmMinIQp = 34;
+            if (stRcParam.stParamH264.u32FrmMaxIQp == 0 || stRcParam.stParamH264.u32FrmMaxIQp < stRcParam.stParamH264.u32FrmMinIQp)
+                stRcParam.stParamH264.u32FrmMaxIQp = 48;
+            stRcParam.stParamH264.s32DeltIpQp = 6;
+            min_iqp = stRcParam.stParamH264.u32MinIQp;
+            max_iqp = stRcParam.stParamH264.u32MaxIQp;
+        }
+    }
+    if (use_q1_capture_pool && min_iqp > 0 && max_iqp >= min_iqp)
+    {
+        // Clamp FirstFrameStartQp strictly inside the final [min_iqp, max_iqp]
+        // bounds so RV1106 mpp_vcodec never rejects the RC param update.
+        if (stRcParam.s32FirstFrameStartQp < min_iqp)
+            stRcParam.s32FirstFrameStartQp = min_iqp;
+        else if (stRcParam.s32FirstFrameStartQp > max_iqp)
+            stRcParam.s32FirstFrameStartQp = max_iqp;
+    }
+    ret = RK_MPI_VENC_SetRcParam(VENC_CHANNEL, &stRcParam);
+    if (ret != RK_SUCCESS)
+        log_warn("RK_MPI_VENC_SetRcParam failed: %#x", ret);
+
+    if (use_q1_capture_pool)
+    {
+        // Keep encoding strictly single-pass without super-frame re-encode/discard
+        // or RC frame-drop so RV1106 VENC always finishes every submitted frame
+        // within a single 16.7 ms frame budget and never drops an ACK.
+        // Set enRcPriority explicitly (1 = BITRATE_FIRST) because Rockit maps 0 to -1.
+        VENC_SUPERFRAME_CFG_S stSuperFrm;
+        memset(&stSuperFrm, 0, sizeof(stSuperFrm));
+        stSuperFrm.enSuperFrmMode = SUPERFRM_NONE;
+        stSuperFrm.enRcPriority = VENC_RC_PRIORITY_BITRATE_FIRST;
+        RK_S32 sf_ret = RK_MPI_VENC_SetSuperFrameStrategy(VENC_CHANNEL, &stSuperFrm);
+        if (sf_ret != RK_SUCCESS)
+            log_warn("RK_MPI_VENC_SetSuperFrameStrategy failed: %#x", sf_ret);
+
+        VENC_FRAMELOST_S stFrmLost;
+        memset(&stFrmLost, 0, sizeof(stFrmLost));
+        stFrmLost.bFrmLostOpen = RK_FALSE;
+        stFrmLost.enFrmLostMode = FRMLOST_NORMAL;
+        RK_S32 fl_ret = RK_MPI_VENC_SetFrameLostStrategy(VENC_CHANNEL, &stFrmLost);
+        if (fl_ret != RK_SUCCESS)
+            log_warn("RK_MPI_VENC_SetFrameLostStrategy failed: %#x", fl_ret);
+    }
 }
 
 static void venc_configure_limited_range_vui(RK_U32 height)
@@ -238,6 +409,7 @@ static void venc_configure_limited_range_vui(RK_U32 height)
             return;
         }
         configure_vui_video_signal(&stH265Vui.stVuiVideoSignal, height);
+        stH265Vui.stVuiBitstreamRestric.bitstream_restriction_flag = 1;
         ret = RK_MPI_VENC_SetH265Vui(VENC_CHANNEL, &stH265Vui);
         if (ret != RK_SUCCESS)
         {
@@ -256,6 +428,7 @@ static void venc_configure_limited_range_vui(RK_U32 height)
             return;
         }
         configure_vui_video_signal(&stH264Vui.stVuiVideoSignal, height);
+        stH264Vui.stVuiBitstreamRestric.bitstream_restriction_flag = 1;
         ret = RK_MPI_VENC_SetH264Vui(VENC_CHANNEL, &stH264Vui);
         if (ret != RK_SUCCESS)
         {
@@ -269,11 +442,15 @@ static void venc_configure_limited_range_vui(RK_U32 height)
 
 static pthread_t venc_read_thread;
 static atomic_bool venc_running;
-static int32_t venc_start(int32_t bitrate, int32_t max_bitrate, int32_t width, int32_t height, uint32_t stride_pixels, int32_t fps)
+static pthread_mutex_t venc_ctrl_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool venc_channel_ready = false;
+static uint32_t venc_stream_buf_size = 0;
+static int32_t venc_start(int32_t bitrate, int32_t max_bitrate, int32_t width, int32_t height, uint32_t stride_pixels, uint32_t vir_height, PIXEL_FORMAT_E pixel_format, int32_t fps)
 {
     int32_t ret;
     VENC_CHN_ATTR_S stAttr;
-    populate_venc_attr(&stAttr, bitrate, max_bitrate, width, height, stride_pixels, fps);
+    populate_venc_attr(&stAttr, bitrate, max_bitrate, width, height, stride_pixels, vir_height, pixel_format, fps);
+    venc_stream_buf_size = stAttr.stVencAttr.u32BufSize;
 
     ret = RK_MPI_VENC_CreateChn(VENC_CHANNEL, &stAttr);
     if (ret != RK_SUCCESS)
@@ -282,7 +459,35 @@ static int32_t venc_start(int32_t bitrate, int32_t max_bitrate, int32_t width, i
         return ret;
     }
 
+    // Reserve RefBufShare for >1080p modes where 40 MiB CMA is tight; <=1080p
+    // has ~20 MiB CMA headroom so dedicated reference/reconstruction buffers
+    // avoid shared-ring artifacts and RC edge cases in mpp_vcodec.ko.
+    if (use_q1_capture_pool && !q1_capture_timing_fits((uint32_t)width, (uint32_t)height))
+    {
+        VENC_CHN_REF_BUF_SHARE_S stRefShare;
+        memset(&stRefShare, 0, sizeof(stRefShare));
+        stRefShare.bEnable = RK_TRUE;
+        RK_S32 share_ret = RK_MPI_VENC_SetChnRefBufShareAttr(VENC_CHANNEL, &stRefShare);
+        if (share_ret != RK_SUCCESS)
+            log_warn("RK_MPI_VENC_SetChnRefBufShareAttr failed: %#x", share_ret);
+    }
+
+    if (use_q1_capture_pool && codec_type != 1)
+    {
+        // H.264 Main profile (profile_idc=77) disallows 8x8 transform in PPS.
+        VENC_H264_TRANS_S stTrans;
+        memset(&stTrans, 0, sizeof(stTrans));
+        if (RK_MPI_VENC_GetH264Trans(VENC_CHANNEL, &stTrans) == RK_SUCCESS)
+        {
+            stTrans.u32TransMode = 1; // 4x4 only
+            RK_S32 tr_ret = RK_MPI_VENC_SetH264Trans(VENC_CHANNEL, &stTrans);
+            if (tr_ret != RK_SUCCESS)
+                log_warn("RK_MPI_VENC_SetH264Trans failed: %#x", tr_ret);
+        }
+    }
+
     venc_configure_limited_range_vui(height);
+    venc_configure_low_latency_rc();
 
     VENC_RECV_PIC_PARAM_S stRecvParam;
     memset(&stRecvParam, 0, sizeof(VENC_RECV_PIC_PARAM_S));
@@ -295,10 +500,16 @@ static int32_t venc_start(int32_t bitrate, int32_t max_bitrate, int32_t width, i
     }
 
     venc_running = true;
+    pthread_mutex_lock(&venc_ctrl_mutex);
+    venc_channel_ready = true;
+    pthread_mutex_unlock(&venc_ctrl_mutex);
     int thread_error = pthread_create(&venc_read_thread, NULL, venc_read_stream, NULL);
     if (thread_error != 0)
     {
         RK_LOGE("Failed to create venc_read_thread: %s", strerror(thread_error));
+        pthread_mutex_lock(&venc_ctrl_mutex);
+        venc_channel_ready = false;
+        pthread_mutex_unlock(&venc_ctrl_mutex);
         venc_running = false;
         if (RK_MPI_VENC_StopRecvFrame(VENC_CHANNEL) != RK_SUCCESS)
             log_error("Failed to stop VENC after thread creation error");
@@ -316,9 +527,13 @@ destroy_channel:
 
 static int32_t venc_stop()
 {
+    pthread_mutex_lock(&venc_ctrl_mutex);
+    venc_channel_ready = false;
+    pthread_mutex_unlock(&venc_ctrl_mutex);
     venc_running = false;
     pthread_join(venc_read_thread, NULL);
 
+    pthread_mutex_lock(&venc_ctrl_mutex);
     int32_t ret = RK_MPI_VENC_StopRecvFrame(VENC_CHANNEL);
     if (ret != RK_SUCCESS)
     {
@@ -326,6 +541,7 @@ static int32_t venc_stop()
     }
 
     int32_t destroy_ret = RK_MPI_VENC_DestroyChn(VENC_CHANNEL);
+    pthread_mutex_unlock(&venc_ctrl_mutex);
     if (destroy_ret != RK_SUCCESS)
     {
         RK_LOGE("Failed to destroy VENC_CHANNEL, error code: %d", destroy_ret);
@@ -341,29 +557,39 @@ struct buffer
     MB_BLK mb_blk;
 };
 
-enum { input_buffer_count = 3 };
+enum { max_input_buffers = 4, legacy_input_buffers = 3 };
 static pthread_mutex_t capture_ack_lock = PTHREAD_MUTEX_INITIALIZER;
 static int capture_ack_fd = -1;
+static unsigned active_input_buffers = legacy_input_buffers;
 static struct {
     uint64_t pts;
+    uint64_t submitted_us;
     bool encoded;
-} capture_pending[input_buffer_count];
+} capture_pending[max_input_buffers];
 
 // Only the capture thread queues V4L2 buffers. The VENC thread notifies it
-// after it receives the encoded frame with that input's PTS.
+// once VENC finishes emitting the encoded frame with that input's PTS.
+// Because VENC runs in NORMALP (zero B-frame reorder) FIFO order, finishing
+// `pts` guarantees every earlier submitted slot (`<= pts`) that VENC encoded
+// or skipped is no longer in use and can be reclaimed immediately instead of
+// leaking until the two-second watchdog tears down capture.
 static void acknowledge_capture(uint64_t pts)
 {
     if (!pts || capture_ack_fd < 0)
         return;
+    bool woke = false;
     pthread_mutex_lock(&capture_ack_lock);
-    for (unsigned i = 0; i < input_buffer_count; i++)
+    for (unsigned i = 0; i < active_input_buffers; i++)
     {
-        if (capture_pending[i].pts == pts && !capture_pending[i].encoded)
+        if (capture_pending[i].pts != 0 && capture_pending[i].pts == pts && !capture_pending[i].encoded)
         {
             capture_pending[i].encoded = true;
-            while (eventfd_write(capture_ack_fd, 1) < 0 && errno == EINTR) {}
-            break;
+            woke = true;
         }
+    }
+    if (woke)
+    {
+        while (eventfd_write(capture_ack_fd, 1) < 0 && errno == EINTR) {}
     }
     pthread_mutex_unlock(&capture_ack_lock);
 }
@@ -385,25 +611,26 @@ static int queue_capture(int fd, unsigned index, struct buffer *buffers)
     return 0;
 }
 
-static int reclaim_encoded(int fd, struct buffer *buffers)
+static int reclaim_encoded(int fd, struct buffer *buffers, unsigned buf_count)
 {
     uint64_t now = get_us();
     unsigned ready = 0;
     int pending = 0;
     pthread_mutex_lock(&capture_ack_lock);
-    for (unsigned i = 0; i < input_buffer_count; i++)
+    for (unsigned i = 0; i < buf_count; i++)
     {
         if (!capture_pending[i].pts)
             continue;
         if (capture_pending[i].encoded)
         {
             capture_pending[i].pts = 0;
+            capture_pending[i].submitted_us = 0;
             capture_pending[i].encoded = false;
             ready |= 1U << i;
         }
-        else if (now - capture_pending[i].pts > 2000000)
+        else if (now - capture_pending[i].submitted_us > (use_q1_capture_pool ? 600000 : 2000000))
         {
-            log_error("VENC did not finish capture slot %u within two seconds", i);
+            log_error("VENC did not finish capture slot %u within deadline", i);
             pending = -1;
             break;
         }
@@ -411,18 +638,55 @@ static int reclaim_encoded(int fd, struct buffer *buffers)
             pending++;
     }
     pthread_mutex_unlock(&capture_ack_lock);
-    for (unsigned i = 0; i < input_buffer_count; i++)
+    for (unsigned i = 0; i < buf_count; i++)
         if ((ready & (1U << i)) && queue_capture(fd, i, buffers) < 0)
             return -1;
     return pending;
 }
 
-
-// The size of one capture buffer in the pool. A frame that needs more is not
-// captured: a request to the pool for a larger block does not return.
-static uint32_t capture_block_bytes(void)
+static uint64_t q1_cma_total_bytes(void)
 {
-    return use_q1_capture_pool ? Q1_CAPTURE_BLOCK_BYTES : 1920 * 1080 * 3;
+    FILE *file = fopen("/proc/meminfo", "r");
+    if (!file)
+        return 0;
+    char line[128];
+    uint64_t total_kib = 0;
+    while (fgets(line, sizeof(line), file))
+    {
+        if (strncmp(line, "CmaTotal:", 9) == 0)
+        {
+            unsigned long long val = 0;
+            if (sscanf(line + 9, "%llu", &val) == 1)
+                total_kib = (uint64_t)val;
+            break;
+        }
+    }
+    fclose(file);
+    return total_kib * 1024ULL;
+}
+
+static bool q1_timing_supported(uint32_t width, uint32_t height)
+{
+    if (q1_capture_timing_fits(width, height))
+        return true;
+    if (!q1_capture_timing_fits_4k(width, height))
+        return false;
+    // High-resolution (>1080p up to 4K) capture needs 3 YUYV DMA buffers plus
+    // VENC reference and bitstream memory in CMA. Compare against CmaTotal so
+    // an active 1080p stream's CMA pool does not spuriously reject a valid
+    // resolution upgrade before the old pool is torn down, while still rejecting
+    // modes (like 4K YUYV = 47.5 MiB) that cannot physically fit in 40 MiB CMA.
+    uint64_t needed = 3ULL * q1_yuyv_frame_bytes(width, height) + 12ULL * 1024ULL * 1024ULL;
+    uint64_t cma_total = q1_cma_total_bytes();
+    const char *allow_env = getenv("JETKVM_Q1_ALLOW_4K");
+    if (allow_env && strcmp(allow_env, "1") == 0)
+        return cma_total == 0 || cma_total >= needed;
+    return cma_total >= needed;
+}
+
+static uint32_t legacy_capture_block_bytes(void)
+{
+    return 1920 * 1080 * 3;
 }
 
 static bool has_q1_capture_sku(void)
@@ -437,16 +701,27 @@ static bool has_q1_capture_sku(void)
     return strcmp(sku, "oraybox-q1pro") == 0;
 }
 
+static MB_POOL create_capture_pool(uint32_t block_bytes, unsigned buf_count)
+{
+    MB_POOL_CONFIG_S stMbPoolCfg;
+    memset(&stMbPoolCfg, 0, sizeof(MB_POOL_CONFIG_S));
+    stMbPoolCfg.u64MBSize = block_bytes;
+    stMbPoolCfg.u32MBCnt = buf_count;
+    stMbPoolCfg.enAllocType = MB_ALLOC_TYPE_DMA;
+    stMbPoolCfg.bPreAlloc = RK_TRUE;
+    return RK_MPI_MB_CreatePool(&stMbPoolCfg);
+}
+
 static int32_t buf_init(bool q1_pro)
 {
     use_q1_capture_pool = q1_pro;
-    MB_POOL_CONFIG_S stMbPoolCfg;
-    memset(&stMbPoolCfg, 0, sizeof(MB_POOL_CONFIG_S));
-    stMbPoolCfg.u64MBSize = capture_block_bytes();
-    stMbPoolCfg.u32MBCnt = input_buffer_count;
-    stMbPoolCfg.enAllocType = MB_ALLOC_TYPE_DMA;
-    stMbPoolCfg.bPreAlloc = RK_TRUE;
-    memPool = RK_MPI_MB_CreatePool(&stMbPoolCfg);
+    if (q1_pro)
+    {
+        // Q1 Pro allocates a resolution-matched capture pool per stream so idle
+        // sessions hold no CMA and 1080p/4K streams size their pools accurately.
+        return RK_SUCCESS;
+    }
+    memPool = create_capture_pool(legacy_capture_block_bytes(), legacy_input_buffers);
     if (memPool == MB_INVALID_POOLID)
     {
         return -1;
@@ -487,8 +762,11 @@ int video_init(float factor)
         return RK_SUCCESS;
     }
     log_error("failed to create format detector: %s", strerror(ret));
-    RK_MPI_MB_DestroyPool(memPool);
-    memPool = MB_INVALID_POOLID;
+    if (memPool != MB_INVALID_POOLID)
+    {
+        RK_MPI_MB_DestroyPool(memPool);
+        memPool = MB_INVALID_POOLID;
+    }
 exit_mpi:
     RK_MPI_SYS_Exit();
 close_device:
@@ -526,6 +804,91 @@ close_device:
 //     return RK_SUCCESS;
 // }
 
+// Synchronize the actual ring-buffer DMABUF byte range for this VENC packet.
+// Rockit passes u32Offset directly to DMA_BUF_IOCTL_SYNC_PARTIAL relative to the
+// ring DMABUF start, so syncing offset 0 misses cache lines whenever u32Offset > 0.
+// Wrap-around packets span [offset, ring_size) + [0, rem), matching mpp_vcodec.ko.
+static RK_S32 venc_sync_stream_cache(MB_BLK blk, uint32_t offset, uint32_t len, uint32_t ring_size, bool start, bool *used_full_sync)
+{
+    if (start)
+    {
+        *used_full_sync = false;
+        if (ring_size > 0 && offset < ring_size && len <= ring_size)
+        {
+            RK_S32 ret;
+            if ((uint64_t)offset + (uint64_t)len <= (uint64_t)ring_size)
+            {
+                ret = RK_MPI_MMZ_FlushCacheStart(blk, offset, len, RK_MMZ_SYNC_READONLY);
+            }
+            else
+            {
+                uint32_t first_len = ring_size - offset;
+                uint32_t second_len = len - first_len;
+                ret = RK_MPI_MMZ_FlushCacheStart(blk, offset, first_len, RK_MMZ_SYNC_READONLY);
+                if (ret == RK_SUCCESS && second_len > 0)
+                {
+                    ret = RK_MPI_MMZ_FlushCacheStart(blk, 0, second_len, RK_MMZ_SYNC_READONLY);
+                    if (ret != RK_SUCCESS)
+                        (void)RK_MPI_MMZ_FlushCacheEnd(blk, offset, first_len, RK_MMZ_SYNC_READONLY);
+                }
+            }
+            if (ret == RK_SUCCESS)
+                return RK_SUCCESS;
+        }
+        *used_full_sync = true;
+        return RK_MPI_MMZ_FlushCacheStart(blk, 0, 0, RK_MMZ_SYNC_READONLY);
+    }
+
+    if (*used_full_sync || ring_size == 0 || offset >= ring_size || len > ring_size)
+        return RK_MPI_MMZ_FlushCacheEnd(blk, 0, 0, RK_MMZ_SYNC_READONLY);
+
+    if ((uint64_t)offset + (uint64_t)len <= (uint64_t)ring_size)
+        return RK_MPI_MMZ_FlushCacheEnd(blk, offset, len, RK_MMZ_SYNC_READONLY);
+
+    uint32_t first_len = ring_size - offset;
+    uint32_t second_len = len - first_len;
+    RK_S32 r1 = RK_MPI_MMZ_FlushCacheEnd(blk, offset, first_len, RK_MMZ_SYNC_READONLY);
+    RK_S32 r2 = second_len > 0 ? RK_MPI_MMZ_FlushCacheEnd(blk, 0, second_len, RK_MMZ_SYNC_READONLY) : RK_SUCCESS;
+    return r1 != RK_SUCCESS ? r1 : r2;
+}
+
+static bool q1_read_rkcif_err_counts(uint64_t *size_err, uint64_t *overflow)
+{
+    FILE *file = fopen("/proc/rkcif-mipi-lvds", "r");
+    if (!file)
+        return false;
+    char line[160];
+    bool got_size = false;
+    bool got_ovf = false;
+    while (fgets(line, sizeof(line), file))
+    {
+        const char *p = strstr(line, "csi size err:");
+        if (p)
+        {
+            unsigned long long v = 0;
+            if (sscanf(p + 13, "%llu", &v) == 1)
+            {
+                *size_err = (uint64_t)v;
+                got_size = true;
+            }
+        }
+        p = strstr(line, "csi over flow:");
+        if (p)
+        {
+            unsigned long long v = 0;
+            if (sscanf(p + 14, "%llu", &v) == 1)
+            {
+                *overflow = (uint64_t)v;
+                got_ovf = true;
+            }
+        }
+        if (got_size && got_ovf)
+            break;
+    }
+    fclose(file);
+    return got_size || got_ovf;
+}
+
 /**
  * @brief Continuously reads encoded video streams and sends them over unix socket.
  *
@@ -538,10 +901,14 @@ static void *venc_read_stream(void *arg)
     int loopCount = 0;
     int s32Ret;
 
-    VENC_PACK_S pack = {0};
-    VENC_STREAM_S stFrame = {.pstPack = &pack};
+    VENC_PACK_S pack;
+    VENC_STREAM_S stFrame;
     while (venc_running)
     {
+        memset(&pack, 0, sizeof(pack));
+        memset(&stFrame, 0, sizeof(stFrame));
+        stFrame.pstPack = &pack;
+        stFrame.u32PackCount = 1;
         log_trace("RK_MPI_VENC_GetStream");
         s32Ret = RK_MPI_VENC_GetStream(VENC_CHANNEL, &stFrame, 200); // blocks max 200ms
         if (s32Ret == RK_SUCCESS)
@@ -557,10 +924,52 @@ static void *venc_read_stream(void *arg)
             uint64_t capacity = RK_MPI_MB_GetSize(packet->pMbBlk);
             // Rockit maps this packet's MB at its payload. u32Offset is its
             // position in the encoder ring, not an offset into the mapped MB.
-            if (base && capacity != UINT64_MAX && packet->u32Len <= capacity &&
-                packet->u32Len <= INT_MAX)
-                video_send_frame(base, packet->u32Len, packet->u64PTS);
-            else
+            if (base && capacity != UINT64_MAX && packet->u32Len > 0 &&
+                packet->u32Len <= capacity && packet->u32Len <= INT_MAX)
+            {
+                bool need_idr = false;
+                // Range-sync only the encoded payload bytes when this VENC
+                // output block is cacheable (flushing the entire multi-MiB ring
+                // 60x/s stalls the single-core RV1106). Reject cache-sync errors
+                // instead of forwarding potentially stale/corrupted bytes.
+                RK_S32 cacheable = RK_MPI_MMZ_IsCacheable(packet->pMbBlk);
+                if (cacheable < 0)
+                {
+                    log_error("RK_MPI_MMZ_IsCacheable failed: %#x", cacheable);
+                    need_idr = true;
+                }
+                else if (cacheable == 1)
+                {
+                    bool used_full_sync = false;
+                    RK_S32 sync_ret = venc_sync_stream_cache(packet->pMbBlk, packet->u32Offset, packet->u32Len, venc_stream_buf_size, true, &used_full_sync);
+                    if (sync_ret != RK_SUCCESS)
+                    {
+                        log_error("RK_MPI_MMZ_FlushCacheStart failed: %#x", sync_ret);
+                        need_idr = true;
+                    }
+                    else
+                    {
+                        video_send_frame(base, packet->u32Len, packet->u64PTS);
+                        RK_S32 end_ret = venc_sync_stream_cache(packet->pMbBlk, packet->u32Offset, packet->u32Len, venc_stream_buf_size, false, &used_full_sync);
+                        if (end_ret != RK_SUCCESS)
+                            log_warn("RK_MPI_MMZ_FlushCacheEnd failed: %#x", end_ret);
+                    }
+                }
+                else
+                {
+                    video_send_frame(base, packet->u32Len, packet->u64PTS);
+                }
+                s32Ret = RK_MPI_VENC_ReleaseStream(VENC_CHANNEL, &stFrame);
+                if (s32Ret != RK_SUCCESS)
+                {
+                    log_error("RK_MPI_VENC_ReleaseStream fail %x", s32Ret);
+                }
+                if (need_idr)
+                    video_request_keyframe();
+                loopCount++;
+                continue;
+            }
+            else if (packet->u32Len > 0)
                 log_error("Invalid mapped VENC payload: ring offset %u length %u capacity %llu",
                           packet->u32Offset, packet->u32Len, (unsigned long long)capacity);
 
@@ -646,7 +1055,6 @@ void *run_video_stream(void *arg)
 {
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
-    const uint32_t input_buffer_size = capture_block_bytes();
     log_info("running video stream");
 
     set_streaming_stopped(false);
@@ -658,7 +1066,7 @@ void *run_video_stream(void *arg)
             continue;
         }
 
-        int video_dev_fd = open(VIDEO_DEV, O_RDWR);
+        int video_dev_fd = open(VIDEO_DEV, O_RDWR | O_NONBLOCK);
         if (video_dev_fd < 0)
         {
             log_error("failed to open video capture device %s: %s", VIDEO_DEV, strerror(errno));
@@ -671,6 +1079,9 @@ void *run_video_stream(void *arg)
         uint32_t height = detected_height;
         uint32_t fps = detected_fps;
         struct v4l2_format fmt;
+        // RV1106 rkcif receiving YUYV8_2X8 from LT7911D outputs full 4:2:2 UV
+        // lines even when NV12 is requested, causing 2x vertical chroma stretch
+        // and +1 MiB CMA DMA overflow. Capture YUYV directly (interleaved 4:2:2).
         memset(&fmt, 0, sizeof(struct v4l2_format));
         fmt.type = type;
         fmt.fmt.pix_mp.width = width;
@@ -686,24 +1097,51 @@ void *run_video_stream(void *arg)
             close(video_dev_fd);
             continue;
         }
-        log_info("capture colorimetry: colorspace=%u ycbcr_enc=%u quantization=%u xfer=%u",
+        log_info("capture format: YUYV %ux%u colorimetry: colorspace=%u ycbcr_enc=%u quantization=%u xfer=%u",
+                 width, height,
                  fmt.fmt.pix_mp.colorspace, fmt.fmt.pix_mp.ycbcr_enc,
                  fmt.fmt.pix_mp.quantization, fmt.fmt.pix_mp.xfer_func);
 
         const struct v4l2_pix_format_mplane *capture = &fmt.fmt.pix_mp;
         const struct v4l2_plane_pix_format *plane = &capture->plane_fmt[0];
         const uint32_t stride_pixels = plane->bytesperline / 2;
-        if (capture->pixelformat != V4L2_PIX_FMT_YUYV || capture->num_planes != 1 ||
+        const uint32_t venc_vir_height = RK_ALIGN_16(height);
+        const PIXEL_FORMAT_E venc_pixel_format = RK_FMT_YUV422_YUYV;
+        const uint64_t min_bytesused = (uint64_t)plane->bytesperline * height;
+        const uint64_t aligned_bytes = (uint64_t)plane->bytesperline * RK_ALIGN_16((uint64_t)height);
+        const bool high_res = !q1_capture_timing_fits(width, height);
+
+        uint32_t input_buffer_size = legacy_capture_block_bytes();
+        unsigned buf_count = legacy_input_buffers;
+        if (use_q1_capture_pool)
+        {
+            // RV1106 rkcif ping-pong holds 2 active hardware slots (curr_buf/next_buf)
+            // and requires >=1 free replacement in buf_head on every frame-end IRQ so it
+            // never aliases curr_buf==next_buf or returns -EINVAL (capture.c:2632-2703).
+            // With max_pending=1 in VENC, 4 buffers (~16.3 MiB + 4.4 MiB VENC = 20.7 MiB
+            // of 40 MiB CMA) guarantee >=3 buffers in rkcif at all times for <=1080p.
+            buf_count = high_res ? legacy_input_buffers : max_input_buffers;
+            input_buffer_size = high_res ? (uint32_t)q1_yuyv_frame_bytes(width, height) : Q1_CAPTURE_BLOCK_BYTES;
+            if (aligned_bytes > input_buffer_size && aligned_bytes <= (uint64_t)UINT32_MAX &&
+                (high_res && aligned_bytes <= q1_yuyv_frame_bytes(Q1_MAX_WIDTH, Q1_MAX_HEIGHT)))
+            {
+                input_buffer_size = (uint32_t)aligned_bytes;
+            }
+        }
+
+        const bool format_valid = (capture->pixelformat == V4L2_PIX_FMT_YUYV && plane->bytesperline % 32 == 0);
+        if (!format_valid || capture->num_planes != 1 ||
             !width || !height || capture->width != width || capture->height != height ||
-            plane->bytesperline % 32 != 0 || stride_pixels < width ||
-            (uint64_t)plane->bytesperline * height > plane->sizeimage ||
+            stride_pixels < width ||
+            min_bytesused > plane->sizeimage ||
             plane->sizeimage > input_buffer_size ||
-            (uint64_t)plane->bytesperline * RK_ALIGN_16((uint64_t)height) > input_buffer_size)
+            aligned_bytes > input_buffer_size)
         {
             log_error("Cannot encode capture format %#x %ux%u, %u planes, %u bytes/line, %u bytes; "
                       "expected single-plane YUYV %ux%u with a 16-pixel aligned stride, buffer limit %u",
                       capture->pixelformat, capture->width, capture->height, capture->num_planes,
-                      plane->bytesperline, plane->sizeimage, width, height, input_buffer_size);
+                      plane->bytesperline, plane->sizeimage,
+                      width, height, input_buffer_size);
             close(video_dev_fd);
             usleep(1000000);
             continue;
@@ -712,7 +1150,7 @@ void *run_video_stream(void *arg)
         struct v4l2_buffer buf;
 
         struct v4l2_requestbuffers req = {0};
-        req.count = input_buffer_count;
+        req.count = buf_count;
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         req.memory = V4L2_MEMORY_DMABUF;
 
@@ -723,15 +1161,30 @@ void *run_video_stream(void *arg)
             usleep(1000000);
             continue;
         }
-        log_info("VIDIOC_REQBUFS successful");
+        if (req.count < 2 || req.count > max_input_buffers)
+        {
+            log_error("VIDIOC_REQBUFS returned unsupported buffer count %u (requested %u)", req.count, buf_count);
+            close(video_dev_fd);
+            usleep(1000000);
+            continue;
+        }
+        if (req.count < buf_count)
+        {
+            log_warn("VIDIOC_REQBUFS granted %u buffers (requested %u)", req.count, buf_count);
+            buf_count = req.count;
+        }
+        log_info("VIDIOC_REQBUFS successful (%u buffers)", buf_count);
 
-        struct buffer buffers[3] = {};
+        struct buffer buffers[max_input_buffers] = {};
         bool capture_started = false;
         bool encoder_started = false;
+        MB_POOL stream_pool = MB_INVALID_POOLID;
+        MB_POOL active_pool = memPool;
+        active_input_buffers = buf_count;
         log_info("allocated buffers");
 
-        int queried = 0;
-        for (; queried < input_buffer_count; queried++)
+        unsigned queried = 0;
+        for (; queried < buf_count; queried++)
         {
             struct v4l2_plane *planes_buffer = &buffers[queried].plane_buffer;
             memset(planes_buffer, 0, sizeof(struct v4l2_plane));
@@ -750,31 +1203,41 @@ void *run_video_stream(void *arg)
             }
             if (planes_buffer->length < plane->sizeimage || planes_buffer->length > input_buffer_size)
             {
-                log_error("Capture buffer %d requires %u bytes, expected %u to %u",
+                log_error("Capture buffer %u requires %u bytes, expected %u to %u",
                           queried, planes_buffer->length, plane->sizeimage, input_buffer_size);
                 break;
             }
-            log_info("VIDIOC_QUERYBUF successful for buffer %d", queried);
+            log_info("VIDIOC_QUERYBUF successful for buffer %u", queried);
 
             log_info("plane: length = %d", planes_buffer->length);
             log_info("plane: offset = %d", planes_buffer->m.mem_offset);
         }
-        if (queried != input_buffer_count)
+        if (queried != buf_count)
         {
             close(video_dev_fd);
             usleep(1000000);
             continue;
         }
-        for (int i = 0; i < input_buffer_count; i++)
+        if (use_q1_capture_pool)
+        {
+            stream_pool = create_capture_pool(input_buffer_size, buf_count);
+            if (stream_pool == MB_INVALID_POOLID)
+            {
+                log_error("Failed to create Q1 capture pool (%u x %u bytes)", buf_count, input_buffer_size);
+                goto cleanup;
+            }
+            active_pool = stream_pool;
+        }
+        for (unsigned i = 0; i < buf_count; i++)
         {
             struct v4l2_plane *planes_buffer = &buffers[i].plane_buffer;
-            MB_BLK blk = RK_MPI_MB_GetMB(memPool, input_buffer_size, RK_FALSE);
+            MB_BLK blk = RK_MPI_MB_GetMB(active_pool, input_buffer_size, RK_FALSE);
             if (blk == NULL)
             {
                 log_error("get mb blk failed!");
                 goto cleanup;
             }
-            log_info("Got memory block for buffer %d", i);
+            log_info("Got memory block for buffer %u", i);
 
             buffers[i].mb_blk = blk;
 
@@ -784,28 +1247,22 @@ void *run_video_stream(void *arg)
                 log_error("RK_MPI_MB_Handle2Fd failed!");
                 goto cleanup;
             }
-            log_info("Converted memory block to file descriptor for buffer %d", i);
+            log_info("Converted memory block to file descriptor for buffer %u", i);
             planes_buffer->m.fd = buf_fd;
         }
 
-        for (int i = 0; i < input_buffer_count; ++i)
+        for (unsigned i = 0; i < buf_count; ++i)
         {
             if (queue_capture(video_dev_fd, i, buffers) < 0)
                 goto cleanup;
-            log_info("VIDIOC_QBUF successful for buffer %d", i);
+            log_info("VIDIOC_QBUF successful for buffer %u", i);
         }
 
-        if (ioctl(video_dev_fd, VIDIOC_STREAMON, &type) < 0)
-        {
-            log_error("VIDIOC_STREAMON failed: %s", strerror(errno));
-            goto cleanup;
-        }
-        capture_started = true;
-
-        struct v4l2_plane tmp_plane = {0};
-
-        // Set VENC parameters
-        int32_t bitrate = calculate_bitrate(quality_factor, width, height);
+        // Start VENC BEFORE VIDIOC_STREAMON so encoder initialization never
+        // fills the V4L2 done_list with stale pre-encode frames.
+        RK_U32 bitrate = 0, max_bitrate = 0, min_bitrate = 0;
+        venc_target_bitrates(quality_factor, (int)width, (int)height, codec_type == 1, &bitrate, &max_bitrate, &min_bitrate);
+        (void)min_bitrate;
         if (use_q1_capture_pool)
         {
             memset(capture_pending, 0, sizeof(capture_pending));
@@ -816,7 +1273,7 @@ void *run_video_stream(void *arg)
                 goto cleanup;
             }
         }
-        RK_S32 ret = venc_start(bitrate, bitrate * 3 / 2, width, height, stride_pixels, fps);
+        RK_S32 ret = venc_start((int32_t)bitrate, (int32_t)max_bitrate, width, height, stride_pixels, venc_vir_height, venc_pixel_format, fps);
         if (ret != RK_SUCCESS)
         {
             log_error("Set VENC parameters failed with %#x", ret);
@@ -824,18 +1281,38 @@ void *run_video_stream(void *arg)
         }
         encoder_started = true;
 
+        if (ioctl(video_dev_fd, VIDIOC_STREAMON, &type) < 0)
+        {
+            log_error("VIDIOC_STREAMON failed: %s", strerror(errno));
+            goto cleanup;
+        }
+        capture_started = true;
+
+        struct v4l2_plane tmp_plane = {0};
+
         fd_set fds;
         struct timeval tv;
         int r;
         uint32_t num = 0;
+        uint64_t last_submitted_pts = 0;
+        // Skip the first 2 frames after VIDIOC_STREAMON on Q1 Pro so transient
+        // LT7911D MIPI CSI-2 size-error frames during display wake-up never
+        // corrupt the initial IDR.
+        unsigned warmup_skip = use_q1_capture_pool ? 2 : 0;
+        uint64_t last_cif_size_err = 0, last_cif_overflow = 0;
+        bool has_cif_err_stats = use_q1_capture_pool && q1_read_rkcif_err_counts(&last_cif_size_err, &last_cif_overflow);
+        bool pending_cif_err_check = has_cif_err_stats;
+        unsigned cif_err_discard = 0;
+        uint64_t prev_dq_v4l2_us = 0;
+        uint64_t frame_period_us = fps > 0 ? (1000000ULL / fps) : 16667ULL;
         VIDEO_FRAME_INFO_S stFrame;
         memset(&stFrame, 0, sizeof(VIDEO_FRAME_INFO_S));
         stFrame.stVFrame.u32Width = width;
         stFrame.stVFrame.u32Height = height;
         stFrame.stVFrame.u32VirWidth = stride_pixels;
-        stFrame.stVFrame.u32VirHeight = RK_ALIGN_16(height);
+        stFrame.stVFrame.u32VirHeight = venc_vir_height;
         stFrame.stVFrame.enField = VIDEO_FIELD_FRAME;
-        stFrame.stVFrame.enPixelFormat = RK_FMT_YUV422_YUYV;
+        stFrame.stVFrame.enPixelFormat = venc_pixel_format;
         stFrame.stVFrame.enVideoFormat = VIDEO_FORMAT_LINEAR;
         stFrame.stVFrame.enCompressMode = COMPRESS_MODE_NONE;
         stFrame.stVFrame.enDynamicRange = DYNAMIC_RANGE_SDR8;
@@ -843,16 +1320,28 @@ void *run_video_stream(void *arg)
 
         while (streaming_flag)
         {
-            int pending = use_q1_capture_pool ? reclaim_encoded(video_dev_fd, buffers) : 0;
+            int pending = use_q1_capture_pool ? reclaim_encoded(video_dev_fd, buffers, buf_count) : 0;
             if (pending < 0 || !streaming_flag)
                 break;
+            // Keep at most 1 capture buffer in flight inside VENC on Q1 Pro, AND
+            // always keep video_dev_fd in select() so completed V4L2 frames while
+            // VENC is busy are immediately recycled (DQBUF -> QBUF) back into
+            // rkcif's buf_head instead of starving ping-pong DMA or queuing stale frames.
+            unsigned max_pending = (use_q1_capture_pool && buf_count >= 3) ? 1 : buf_count;
             FD_ZERO(&fds);
-            if (pending < input_buffer_count)
-                FD_SET(video_dev_fd, &fds);
+            FD_SET(video_dev_fd, &fds);
             if (capture_ack_fd >= 0)
                 FD_SET(capture_ack_fd, &fds);
-            tv.tv_sec = 1;
-            tv.tv_usec = 0;
+            if (pending > 0)
+            {
+                tv.tv_sec = 0;
+                tv.tv_usec = 100000;
+            }
+            else
+            {
+                tv.tv_sec = 1;
+                tv.tv_usec = 0;
+            }
 
             int maxfd = video_dev_fd > capture_ack_fd ? video_dev_fd : capture_ack_fd;
             r = select(maxfd + 1, &fds, NULL, NULL, &tv);
@@ -877,6 +1366,12 @@ void *run_video_stream(void *arg)
             {
                 eventfd_t completions;
                 while (eventfd_read(capture_ack_fd, &completions) < 0 && errno == EINTR) {}
+                if (use_q1_capture_pool)
+                {
+                    pending = reclaim_encoded(video_dev_fd, buffers, buf_count);
+                    if (pending < 0 || !streaming_flag)
+                        break;
+                }
             }
             if (!FD_ISSET(video_dev_fd, &fds))
                 continue;
@@ -887,36 +1382,115 @@ void *run_video_stream(void *arg)
             buf.length = 1;
             if (ioctl(video_dev_fd, VIDIOC_DQBUF, &buf) < 0)
             {
+                if (errno == EAGAIN)
+                    continue;
                 log_error("VIDIOC_DQBUF failed: %s", strerror(errno));
                 break;
             }
-            log_trace("got frame, bytesused = %d", tmp_plane.bytesused);
-            if (buf.index >= input_buffer_count)
+            if (buf.index >= buf_count)
             {
                 log_error("Unexpected dequeued buffer index %u", buf.index);
                 break;
             }
-            if (use_q1_capture_pool && ((buf.flags & V4L2_BUF_FLAG_ERROR) || tmp_plane.data_offset ||
-                tmp_plane.bytesused < (uint64_t)plane->bytesperline * height))
+            uint64_t cur_v4l2_us = get_us();
+            if ((buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC)
+            {
+                uint64_t ts_us = (uint64_t)buf.timestamp.tv_sec * 1000000ULL + (uint64_t)buf.timestamp.tv_usec;
+                if (ts_us > 0)
+                    cur_v4l2_us = ts_us;
+            }
+            if (prev_dq_v4l2_us > 0 && cur_v4l2_us > prev_dq_v4l2_us)
+            {
+                uint64_t dq_dt_us = cur_v4l2_us - prev_dq_v4l2_us;
+                if (dq_dt_us > (frame_period_us * 5 / 4) || dq_dt_us < (frame_period_us / 2))
+                    pending_cif_err_check = true;
+            }
+            prev_dq_v4l2_us = cur_v4l2_us;
+
+            // If VENC is still busy encoding the in-flight frame, return this raw
+            // buffer straight to rkcif immediately so buf_head never runs empty
+            // and done_list never accumulates stale frames.
+            if (use_q1_capture_pool && (unsigned)pending >= max_pending)
             {
                 if (queue_capture(video_dev_fd, buf.index, buffers) < 0)
                     break;
                 continue;
             }
+            // Do NOT double-DQBUF peek here: holding 2 capture buffers in userspace
+            // before returning the first starves rkcif ping-pong's buf_head replacement
+            // list and triggers curr_buf==next_buf aliasing.
+            log_trace("got frame, bytesused = %d", tmp_plane.bytesused);
+            if (use_q1_capture_pool && ((buf.flags & V4L2_BUF_FLAG_ERROR) || tmp_plane.data_offset ||
+                tmp_plane.bytesused < min_bytesused))
+            {
+                if (queue_capture(video_dev_fd, buf.index, buffers) < 0)
+                    break;
+                continue;
+            }
+            if (warmup_skip > 0)
+            {
+                warmup_skip--;
+                if (queue_capture(video_dev_fd, buf.index, buffers) < 0)
+                    break;
+                continue;
+            }
+            // rkcif returns truncated/horizontally-shifted DMA buffers on CSI
+            // size/overflow errors without setting V4L2_BUF_FLAG_ERROR, and
+            // those buffers drain across the 4-buffer ping-pong chain. Check
+            // /proc/rkcif-mipi-lvds only on startup or anomalous frame spacing
+            // (zero overhead in steady 60 fps) and flush the full ring on error.
+            if (has_cif_err_stats)
+            {
+                if (pending_cif_err_check || cif_err_discard > 0)
+                {
+                    pending_cif_err_check = false;
+                    uint64_t cur_size_err = last_cif_size_err;
+                    uint64_t cur_overflow = last_cif_overflow;
+                    if (q1_read_rkcif_err_counts(&cur_size_err, &cur_overflow) &&
+                        (cur_size_err > last_cif_size_err || cur_overflow > last_cif_overflow))
+                    {
+                        last_cif_size_err = cur_size_err;
+                        last_cif_overflow = cur_overflow;
+                        cif_err_discard = buf_count;
+                        log_warn("rkcif CSI error (size_err=%llu overflow=%llu), flushing %u capture buffers",
+                                 (unsigned long long)cur_size_err, (unsigned long long)cur_overflow, buf_count);
+                    }
+                }
+                if (cif_err_discard > 0)
+                {
+                    cif_err_discard--;
+                    if (queue_capture(video_dev_fd, buf.index, buffers) < 0)
+                        break;
+                    continue;
+                }
+            }
             stFrame.stVFrame.pMbBlk = buffers[buf.index].mb_blk;
             stFrame.stVFrame.u32TimeRef = num;
-            stFrame.stVFrame.u64PTS = get_us();
+            uint64_t submit_us = get_us();
+            uint64_t frame_pts = submit_us;
+            if ((buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC)
+            {
+                uint64_t v4l2_us = (uint64_t)buf.timestamp.tv_sec * 1000000ULL + (uint64_t)buf.timestamp.tv_usec;
+                if (v4l2_us > 0 && v4l2_us <= submit_us && (submit_us - v4l2_us) < 2000000ULL)
+                    frame_pts = v4l2_us;
+            }
+            if (frame_pts <= last_submitted_pts)
+                frame_pts = last_submitted_pts + 1;
+            last_submitted_pts = frame_pts;
+            stFrame.stVFrame.u64PTS = frame_pts;
             if (use_q1_capture_pool)
             {
                 pthread_mutex_lock(&capture_ack_lock);
-                capture_pending[buf.index].pts = stFrame.stVFrame.u64PTS;
+                capture_pending[buf.index].pts = frame_pts;
+                capture_pending[buf.index].submitted_us = submit_us;
                 capture_pending[buf.index].encoded = false;
                 pthread_mutex_unlock(&capture_ack_lock);
             }
             bool retried = false;
             RK_S32 send_result;
+            RK_S32 send_timeout_ms = use_q1_capture_pool ? 100 : 2000;
         retry_send_frame:
-            send_result = RK_MPI_VENC_SendFrame(VENC_CHANNEL, &stFrame, 2000);
+            send_result = RK_MPI_VENC_SendFrame(VENC_CHANNEL, &stFrame, send_timeout_ms);
             if (send_result != RK_SUCCESS)
             {
                 if (retried == true)
@@ -940,6 +1514,7 @@ void *run_video_stream(void *arg)
             {
                 pthread_mutex_lock(&capture_ack_lock);
                 capture_pending[buf.index].pts = 0;
+                capture_pending[buf.index].submitted_us = 0;
                 pthread_mutex_unlock(&capture_ack_lock);
             }
             if (queue_capture(video_dev_fd, buf.index, buffers) < 0)
@@ -973,12 +1548,16 @@ void *run_video_stream(void *arg)
             capture_ack_fd = -1;
         }
 
-        for (int i = 0; i < input_buffer_count; i++)
+        for (unsigned i = 0; i < buf_count; i++)
         {
             if (buffers[i].mb_blk != NULL)
             {
                 RK_MPI_MB_ReleaseMB((buffers + i)->mb_blk);
             }
+        }
+        if (stream_pool != MB_INVALID_POOLID)
+        {
+            RK_MPI_MB_DestroyPool(stream_pool);
         }
 
         if (!encoder_started)
@@ -1168,9 +1747,23 @@ void *run_detect_format(void *arg)
             }
             else if (errno == ERANGE)
             {
-                // Timings were found, but they are out of range of the hardware capabilities.
-                log_warn("HDMI status: out of range");
-                video_report_format(false, "out_of_range", 0, 0, 0);
+                // LT7911D returns -ERANGE from QUERY_DV_TIMINGS when no source is
+                // attached (all-zero timings) as well as for unsupported modes.
+                struct v4l2_dv_timings cur_timings;
+                memset(&cur_timings, 0, sizeof(cur_timings));
+                if (use_q1_capture_pool &&
+                    ioctl(sub_dev_fd, VIDIOC_G_DV_TIMINGS, &cur_timings) == 0 &&
+                    (cur_timings.bt.width == 0 || cur_timings.bt.height == 0))
+                {
+                    log_info("HDMI status: no signal");
+                    video_report_format(false, "no_signal", 0, 0, 0);
+                }
+                else
+                {
+                    // Timings were found, but they are out of range of the hardware capabilities.
+                    log_warn("HDMI status: out of range");
+                    video_report_format(false, "out_of_range", 0, 0, 0);
+                }
             }
             else
             {
@@ -1179,11 +1772,10 @@ void *run_detect_format(void *arg)
                 continue;
             }
         }
-        else if (use_q1_capture_pool ? !q1_capture_timing_fits(dv_timings.bt.width, dv_timings.bt.height) :
-                 (uint64_t)dv_timings.bt.width * dv_timings.bt.height * 2 > capture_block_bytes())
+        else if (use_q1_capture_pool ? !q1_timing_supported(dv_timings.bt.width, dv_timings.bt.height) :
+                 (uint64_t)dv_timings.bt.width * dv_timings.bt.height * 2 > legacy_capture_block_bytes())
         {
-            // A YUYV frame of this size, at 2 bytes for each pixel, does not
-            // fit a capture buffer.
+            // A capture frame of this size does not fit within the capture pool / CMA budget.
             log_warn("HDMI status: %ux%u is out of range", dv_timings.bt.width, dv_timings.bt.height);
             bool had_signal = detected_signal;
             detected_signal = false;
@@ -1248,9 +1840,55 @@ exit:
 
 void video_set_quality_factor(float factor)
 {
+    if (factor <= 0.0f)
+        factor = 1.0f;
     quality_factor = factor;
 
-    // TODO: update venc bitrate without stopping streaming
+    // Update VENC VBR bitrate live without tearing down V4L2/CMA when streaming.
+    bool updated_live = false;
+    pthread_mutex_lock(&venc_ctrl_mutex);
+    if (venc_channel_ready)
+    {
+        VENC_CHN_ATTR_S stAttr;
+        memset(&stAttr, 0, sizeof(stAttr));
+        if (RK_MPI_VENC_GetChnAttr(VENC_CHANNEL, &stAttr) == RK_SUCCESS &&
+            stAttr.stVencAttr.u32PicWidth > 0 && stAttr.stVencAttr.u32PicHeight > 0)
+        {
+            RK_U32 bitrate = 0, max_bitrate = 0, min_bitrate = 0;
+            venc_target_bitrates(
+                factor,
+                (int)stAttr.stVencAttr.u32PicWidth,
+                (int)stAttr.stVencAttr.u32PicHeight,
+                stAttr.stVencAttr.enType == RK_VIDEO_ID_HEVC,
+                &bitrate, &max_bitrate, &min_bitrate);
+            if (stAttr.stVencAttr.enType == RK_VIDEO_ID_HEVC)
+            {
+                stAttr.stRcAttr.stH265Vbr.u32BitRate = bitrate;
+                stAttr.stRcAttr.stH265Vbr.u32MaxBitRate = max_bitrate;
+                stAttr.stRcAttr.stH265Vbr.u32MinBitRate = min_bitrate;
+            }
+            else
+            {
+                stAttr.stRcAttr.stH264Vbr.u32BitRate = bitrate;
+                stAttr.stRcAttr.stH264Vbr.u32MaxBitRate = max_bitrate;
+                stAttr.stRcAttr.stH264Vbr.u32MinBitRate = min_bitrate;
+            }
+            if (RK_MPI_VENC_SetChnAttr(VENC_CHANNEL, &stAttr) == RK_SUCCESS)
+            {
+                venc_configure_low_latency_rc();
+                log_info("updated VENC bitrate live to %u kbps (max %u kbps)", bitrate, max_bitrate);
+                updated_live = true;
+            }
+            else
+            {
+                log_warn("RK_MPI_VENC_SetChnAttr live bitrate update failed; restarting stream");
+            }
+        }
+    }
+    pthread_mutex_unlock(&venc_ctrl_mutex);
+    if (updated_live)
+        return;
+
     video_restart_streaming();
 }
 
@@ -1264,4 +1902,18 @@ void video_set_codec_type(int type) {
 
 int video_get_codec_type() {
     return codec_type;
+}
+
+void video_request_keyframe() {
+    pthread_mutex_lock(&venc_ctrl_mutex);
+    if (venc_channel_ready)
+    {
+        // RV1106 librockit.so rejects bInstant=RK_TRUE with RK_ERR_VENC_NOT_SUPPORT
+        // (0xa0048008) before dispatching the command; RK_FALSE requests an IDR on
+        // the next encoded frame cleanly.
+        RK_S32 ret = RK_MPI_VENC_RequestIDR(VENC_CHANNEL, RK_FALSE);
+        if (ret != RK_SUCCESS)
+            log_warn("RK_MPI_VENC_RequestIDR failed: %#x", ret);
+    }
+    pthread_mutex_unlock(&venc_ctrl_mutex);
 }

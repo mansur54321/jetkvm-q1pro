@@ -15,8 +15,7 @@ import (
 )
 
 /*
-#cgo LDFLAGS: -Lcgo/lib -ljknative -llvgl
-#cgo CFLAGS: -Icgo/include
+#cgo CFLAGS: -Icgo -Icgo/include
 #include "ctrl.h"
 #include <stdlib.h>
 
@@ -81,10 +80,20 @@ func jetkvm_go_log_handler(level C.int, filename *C.cchar_t, funcname *C.cchar_t
 }
 
 //export jetkvm_go_video_handler
-func jetkvm_go_video_handler(frame *C.cuint8_t, len C.ssize_t, ptsUs C.uint64_t) {
+func jetkvm_go_video_handler(frame *C.cuint8_t, length C.ssize_t, ptsUs C.uint64_t) {
+	if frame == nil || length <= 0 {
+		return
+	}
+	pts := time.Duration(ptsUs) * time.Microsecond
+	if fn := videoFrameDirect.Load(); fn != nil {
+		// Zero-copy slice valid for the duration of the synchronous callback
+		// (RunNativeProcess writes it immediately via writev without retaining).
+		(*fn)(unsafe.Slice((*byte)(unsafe.Pointer(frame)), int(length)), pts)
+		return
+	}
 	videoFrameChan <- videoFrame{
-		data: C.GoBytes(unsafe.Pointer(frame), C.int(len)),
-		pts:  time.Duration(ptsUs) * time.Microsecond,
+		data: C.GoBytes(unsafe.Pointer(frame), C.int(length)),
+		pts:  pts,
 	}
 }
 
@@ -172,6 +181,10 @@ func videoStop() {
 	defer cgoLock.Unlock()
 
 	C.jetkvm_video_stop()
+}
+
+func videoRequestKeyframe() {
+	C.jetkvm_video_request_keyframe()
 }
 
 func videoGetStreamingStatus() VideoStreamingStatus {

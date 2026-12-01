@@ -172,7 +172,17 @@ func (n *Native) VideoSetCodecType(codecType int) error {
 	n.videoLock.Lock()
 	defer n.videoLock.Unlock()
 
-	return videoSetCodecType(codecType)
+	if err := videoSetCodecType(codecType); err != nil {
+		return err
+	}
+	n.activeCodecType.Store(int32(codecType))
+	return nil
+}
+
+// ActiveCodecType returns the last configured codec type lock-free so synchronous
+// C VENC callbacks can inspect it without deadlocking against VideoStop().
+func (n *Native) ActiveCodecType() int {
+	return int(n.activeCodecType.Load())
 }
 
 func (n *Native) VideoGetCodecType() (int, error) {
@@ -260,6 +270,15 @@ func (n *Native) startVideoLocked() {
 	}
 
 	videoStart()
+}
+
+// VideoRequestKeyframe asks the hardware encoder to emit an immediate IDR frame.
+func (n *Native) VideoRequestKeyframe() error {
+	if n.retryVideoInit && !n.videoInitialized() {
+		return nil
+	}
+	videoRequestKeyframe()
+	return nil
 }
 
 // VideoGetStreamingStatus gets the streaming status of the video.

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jetkvm/kvm/internal/audio"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -122,12 +123,8 @@ func TestQ1LocalSyntheticWebRTCInChromium(t *testing.T) {
 		"--disable-background-networking", "--disable-component-update", "--disable-sync",
 		"--disable-default-apps", "--disable-extensions", "--no-first-run", "--no-default-browser-check",
 		"--autoplay-policy=no-user-gesture-required", "--disable-features=WebRtcHideLocalIpsWithMdns",
+		"--disable-audio-output",
 		"--user-data-dir="+t.TempDir(), server.URL+query)
-	if recovery {
-		// ALSA's null playback sink consumes samples without a clock. Chromium's
-		// clocked silent output keeps Web Audio's render timing representative.
-		cmd.Args = append(cmd.Args[:len(cmd.Args)-1], "--disable-audio-output", cmd.Args[len(cmd.Args)-1])
-	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
 	var browserLog bytes.Buffer
@@ -173,10 +170,14 @@ func TestQ1LocalSyntheticWebRTCInChromium(t *testing.T) {
 				}
 				t.Log("real ALSA capture reopened during the six-second clock loss; injected XRUN -> snd_pcm_recover PREPARED -> snd_pcm_start RUNNING")
 			}
+			wantAudioCodec := "audio/G722"
+			if audio.OpusAvailable() {
+				wantAudioCodec = "audio/opus"
+			}
 			if stats.Error != "" || stats.Codec != "video/H264" || stats.Decoded < 30 || stats.Keyframes == 0 || stats.Packets == 0 ||
-				stats.AudioCodec != "audio/G722" || stats.AudioPackets < 30 || stats.ToneHz < low || stats.ToneHz > high ||
+				!strings.EqualFold(stats.AudioCodec, wantAudioCodec) || stats.AudioPackets < 30 || stats.ToneHz < low || stats.ToneHz > high ||
 				stats.Width != 320 || stats.Height != 240 || stats.Presentations < 10 || stats.UniqueCanvas < 10 {
-				t.Fatalf("decode failed: %s", result)
+				t.Fatalf("decode failed (wantAudioCodec=%s): %s", wantAudioCodec, result)
 			}
 			t.Logf("JetKVM submitted %d Annex B access units", n)
 			return

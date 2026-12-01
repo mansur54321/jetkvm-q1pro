@@ -1,6 +1,7 @@
 package native
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -12,11 +13,12 @@ type videoFrame struct {
 }
 
 var (
-	videoFrameChan chan videoFrame       = make(chan videoFrame)
-	videoStateChan chan VideoState       = make(chan VideoState)
-	logChan        chan nativeLogMessage = make(chan nativeLogMessage)
-	indevEventChan chan int              = make(chan int)
-	rpcEventChan   chan string           = make(chan string)
+	videoFrameDirect atomic.Pointer[func(frame []byte, pts time.Duration)]
+	videoFrameChan   chan videoFrame       = make(chan videoFrame)
+	videoStateChan   chan VideoState       = make(chan VideoState)
+	logChan          chan nativeLogMessage = make(chan nativeLogMessage)
+	indevEventChan   chan int              = make(chan int)
+	rpcEventChan     chan string           = make(chan string)
 )
 
 func (n *Native) handleVideoFrameChan() {
