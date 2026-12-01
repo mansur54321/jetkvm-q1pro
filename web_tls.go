@@ -53,7 +53,10 @@ func initCertStore() {
 func getCertificate(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	switch config.TLSMode {
 	case "self-signed":
-		if isTimeSyncNeeded() || !timeSync.IsSyncSuccess() {
+		// On Q1 Pro, rcS advances the clock to build_epoch before launch, so an
+		// offline/airgapped LAN without NTP still has a valid certificate clock
+		// once isTimeSyncNeeded() is false.
+		if isTimeSyncNeeded() || (!isQ1Pro() && (timeSync == nil || !timeSync.IsSyncSuccess())) {
 			return nil, fmt.Errorf("time is not synced")
 		}
 		return certSigner.GetCertificate(info)
@@ -137,6 +140,7 @@ func setTLSState(s TLSState) error {
 		websecureLogger.Info().Msg("Starting websecure server, as TLS mode is enabled")
 		startWebSecureServer()
 	}
+	syncQ1WireGuardTLS()
 
 	// The advertised Bonjour port follows TLS state (443 when on,
 	// 80 when off), so refresh the mDNS service when it flips.
@@ -151,6 +155,23 @@ var (
 	tlsServiceLock = sync.Mutex{}
 	tlsStarted     = false
 )
+
+func syncQ1WireGuardTLS() {
+	if !isQ1Pro() {
+		return
+	}
+	var tlsCfg *tls.Config
+	if config.TLSMode != "" {
+		tlsCfg = &tls.Config{
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{},
+			GetCertificate:   getCertificate,
+		}
+	}
+	if err := q1WireGuard.SetTLSConfig(tlsCfg); err != nil {
+		websecureLogger.Warn().Err(err).Msg("failed to update WireGuard HTTPS listener")
+	}
+}
 
 // RunWebSecureServer runs a web server with TLS.
 func runWebSecureServer() {

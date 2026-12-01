@@ -3,11 +3,18 @@ package q1vpn
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -199,5 +206,116 @@ func TestAuthenticatedHTTPAndWebRTCThroughWireGuard(t *testing.T) {
 	reopened, err := New(m.path).Status()
 	if err != nil || reopened.PublicKey != st.PublicKey || !reopened.Enabled {
 		t.Fatal("failed to restore stored identity", err)
+	}
+
+	// Enable HTTPS (port 443) dynamically on the active WireGuard tunnel.
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "q1-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP(clientIP.String())},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &privKey.PublicKey, privKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: privKey}
+	if err := m.SetTLSConfig(&tls.Config{Certificates: []tls.Certificate{cert}}); err != nil {
+		t.Fatal(err)
+	}
+	httpsTr := &http.Transport{
+		DialContext:     stack.DialContext,
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	defer httpsTr.CloseIdleConnections()
+	httpsClient := &http.Client{Transport: httpsTr, Timeout: 7 * time.Second}
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+clientIP.String()+"/device", nil)
+	req.Header.Set("Authorization", "Bearer test")
+	resp, err := httpsClient.Do(req)
+	if err != nil {
+		t.Fatal("HTTPS over WireGuard failed:", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 || string(body) != "q1" {
+		t.Fatalf("HTTPS over WireGuard status=%d body=%q err=%v", resp.StatusCode, string(body), err)
+	}
+	if err := m.SetTLSConfig(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchedNetTUNBatchReadAndClose(t *testing.T) {
+	local := netip.MustParseAddr("10.99.0.2")
+	dev, stack, err := createBatchedNetTUN([]netip.Addr{local}, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dev.BatchSize() != batchedNetTUNBatchSize {
+		t.Fatalf("BatchSize() = %d, want %d", dev.BatchSize(), batchedNetTUNBatchSize)
+	}
+	udpConn, err := stack.ListenUDPAddrPort(netip.AddrPortFrom(local, 51821))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	dst := &net.UDPAddr{IP: net.IPv4(10, 99, 0, 1), Port: 51822}
+	const wantPkts = 12
+	payload := make([]byte, 200)
+	for i := 0; i < wantPkts; i++ {
+		payload[0] = byte(i)
+		if _, err := udpConn.WriteTo(payload, dst); err != nil {
+			t.Fatalf("WriteTo %d: %v", i, err)
+		}
+	}
+
+	bufs := make([][]byte, dev.BatchSize())
+	sizes := make([]int, dev.BatchSize())
+	for i := range bufs {
+		bufs[i] = make([]byte, 1600)
+	}
+	got := 0
+	n, err := dev.Read(bufs, sizes, 16)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if n < 2 {
+		t.Fatalf("expected batched Read >= 2 packets, got %d", n)
+	}
+	got += n
+	for got < wantPkts {
+		m, err := dev.Read(bufs, sizes, 16)
+		if err != nil {
+			t.Fatalf("Read follow-up: %v", err)
+		}
+		got += m
+	}
+
+	// Close must cleanly wake a blocked Read without panicking.
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := dev.Read(bufs, sizes, 16)
+		readDone <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if err := dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.Close(); err != nil { // idempotent double close
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("expected error from Read after Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Read did not wake after Close")
 	}
 }

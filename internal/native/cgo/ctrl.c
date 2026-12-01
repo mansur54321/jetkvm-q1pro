@@ -403,6 +403,10 @@ int jetkvm_video_get_codec_type() {
     return video_get_codec_type();
 }
 
+void jetkvm_video_request_keyframe() {
+    video_request_keyframe();
+}
+
 int jetkvm_video_set_edid(const char *edid_hex) {
     uint8_t edid[256];
     int edid_len = hex_to_bytes(edid_hex, edid, 256);

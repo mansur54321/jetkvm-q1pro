@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -8,6 +9,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -76,6 +80,59 @@ func main() {
 	}
 }
 
+// tailRingBuffer retains only the last maxBytes of child stdout/stderr in RAM
+// so long-running devices on tmpfs (/tmp) never leak memory or exhaust flash.
+type tailRingBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newTailRingBuffer(maxBytes int) *tailRingBuffer {
+	return &tailRingBuffer{max: maxBytes}
+}
+
+func (r *tailRingBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(p) >= r.max {
+		r.buf = append(r.buf[:0], p[len(p)-r.max:]...)
+		return len(p), nil
+	}
+	if overflow := len(r.buf) + len(p) - r.max; overflow > 0 {
+		copy(r.buf, r.buf[overflow:])
+		r.buf = r.buf[:len(r.buf)-overflow]
+	}
+	r.buf = append(r.buf, p...)
+	return len(p), nil
+}
+
+func (r *tailRingBuffer) Bytes() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]byte, len(r.buf))
+	copy(out, r.buf)
+	return out
+}
+
+const (
+	supervisorLogTailBytes = 256 * 1024
+	supervisorMaxDumps     = 5
+)
+
+// bestEffortWriter mirrors logs to stdout/stderr without aborting MultiWriter
+// or triggering SIGPIPE in the child if the console/UART disappears.
+type bestEffortWriter struct {
+	w io.Writer
+}
+
+func (b bestEffortWriter) Write(p []byte) (int, error) {
+	if b.w != nil {
+		_, _ = b.w.Write(p)
+	}
+	return len(p), nil
+}
+
 func supervise() error {
 	setProcTitle("")
 
@@ -102,23 +159,16 @@ func supervise() error {
 
 	cmd.Env = append(os.Environ(), []string{
 		fmt.Sprintf("%s=%s", supervisor.EnvChildID, kvm.GetBuiltAppVersion()),
-		fmt.Sprintf("%s=%s", supervisor.ErrorDumpLastFile, lastFilePath),
+		fmt.Sprintf("%s=%s", supervisor.EnvLastErrorPath, lastFilePath),
 	}...)
 	cmd.Args = os.Args
 
-	logFile, err := os.CreateTemp("", "jetkvm-stdout.log")
-	defer func() {
-		// we don't care about the errors here
-		_ = logFile.Close()
-		_ = os.Remove(logFile.Name())
-	}()
-	if err != nil {
-		return fmt.Errorf("failed to create log file: %w", err)
-	}
+	logTail := newTailRingBuffer(supervisorLogTailBytes)
 
-	// Use io.MultiWriter to write to both the original streams and our buffers
-	cmd.Stdout = io.MultiWriter(os.Stdout, logFile)
-	cmd.Stderr = io.MultiWriter(os.Stderr, logFile)
+	// Mirror child output to the bounded in-memory tail buffer first, then to
+	// stdout/stderr on a best-effort basis so a closed console never breaks logging.
+	cmd.Stdout = io.MultiWriter(logTail, bestEffortWriter{w: os.Stdout})
+	cmd.Stderr = io.MultiWriter(logTail, bestEffortWriter{w: os.Stderr})
 	if startErr := cmd.Start(); startErr != nil {
 		return fmt.Errorf("failed to start command: %w", startErr)
 	}
@@ -139,24 +189,23 @@ func supervise() error {
 	}
 
 	if exiterr, ok := cmdErr.(*exec.ExitError); ok {
-		// Append crash info to the log file
-		fmt.Fprintf(logFile, "\n=== SUPERVISOR CRASH INFO ===\n")
-		fmt.Fprintf(logFile, "Timestamp: %s\n", time.Now().Format(time.RFC3339))
-		fmt.Fprintf(logFile, "Exit Code: %d\n", exiterr.ExitCode())
+		var dump bytes.Buffer
+		dump.Write(logTail.Bytes())
+		// Append crash info to the dump
+		fmt.Fprintf(&dump, "\n=== SUPERVISOR CRASH INFO ===\n")
+		fmt.Fprintf(&dump, "Timestamp: %s\n", time.Now().Format(time.RFC3339))
+		fmt.Fprintf(&dump, "Exit Code: %d\n", exiterr.ExitCode())
 		if ws, ok := exiterr.Sys().(syscall.WaitStatus); ok {
 			if ws.Signaled() {
-				fmt.Fprintf(logFile, "Signal: %s\n", ws.Signal())
+				fmt.Fprintf(&dump, "Signal: %s\n", ws.Signal())
 			}
 		}
 
 		// Log full system diagnostics
-		diag := diagnostics.New(diagnostics.Options{Writer: logFile})
+		diag := diagnostics.New(diagnostics.Options{Writer: &dump})
 		diag.LogAll("supervisor_crash")
 
-		// Ensure all data is flushed to disk before copying
-		_ = logFile.Sync()
-
-		createErrorDump(logFile)
+		createErrorDump(dump.Bytes())
 		os.Exit(exiterr.ExitCode())
 	}
 
@@ -164,7 +213,7 @@ func supervise() error {
 }
 
 func isSymlinkTo(oldName, newName string) bool {
-	file, err := os.Stat(newName)
+	file, err := os.Lstat(newName)
 	if err != nil {
 		return false
 	}
@@ -186,43 +235,33 @@ func ensureSymlink(oldName, newName string) error {
 	return os.Symlink(oldName, newName)
 }
 
-func renameFile(f *os.File, newName string) error {
-	_ = f.Close()
-
-	// try to rename the file first
-	if err := os.Rename(f.Name(), newName); err == nil {
-		return nil
-	}
-
-	// copy the log file to the error dump directory
-	fnSrc, err := os.Open(f.Name())
+func pruneOldErrorDumps(dir string, keep int, protect string) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("failed to open file: %w", err)
+		return
 	}
-	defer fnSrc.Close()
-
-	fnDst, err := os.Create(newName)
-	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
-	}
-	defer fnDst.Close()
-
-	buf := make([]byte, 1024*1024)
-	for {
-		n, err := fnSrc.Read(buf)
-		if err != nil && err != io.EOF {
-			return fmt.Errorf("failed to read file: %w", err)
+	var dumps []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == protect {
+			continue
 		}
-		if n == 0 {
-			break
-		}
-
-		if _, err := fnDst.Write(buf[:n]); err != nil {
-			return fmt.Errorf("failed to write file: %w", err)
+		if strings.HasPrefix(name, "jetkvm-") && strings.HasSuffix(name, ".log") {
+			dumps = append(dumps, name)
 		}
 	}
-
-	return nil
+	sort.Strings(dumps)
+	maxOthers := keep - 1
+	if protect == "" {
+		maxOthers = keep
+	}
+	if maxOthers < 0 {
+		maxOthers = 0
+	}
+	for len(dumps) > maxOthers {
+		_ = os.Remove(filepath.Join(dir, dumps[0]))
+		dumps = dumps[1:]
+	}
 }
 
 func ensureErrorDumpDir() error {
@@ -237,7 +276,7 @@ func ensureErrorDumpDir() error {
 	return nil
 }
 
-func createErrorDump(logFile *os.File) {
+func createErrorDump(data []byte) {
 	fileName := fmt.Sprintf(
 		supervisor.ErrorDumpTemplate,
 		time.Now().Format("20060102-150405"),
@@ -250,8 +289,8 @@ func createErrorDump(logFile *os.File) {
 	}
 
 	filePath := filepath.Join(supervisor.ErrorDumpDir, fileName)
-	if err := renameFile(logFile, filePath); err != nil {
-		supervisorLogger.Error().Err(err).Msg("failed to copy error dump")
+	if err := os.WriteFile(filePath, data, 0600); err != nil {
+		supervisorLogger.Error().Err(err).Msg("failed to write error dump")
 		return
 	}
 
@@ -263,6 +302,8 @@ func createErrorDump(logFile *os.File) {
 		supervisorLogger.Error().Err(err).Msg("failed to create symlink")
 		return
 	}
+
+	pruneOldErrorDumps(supervisor.ErrorDumpDir, supervisorMaxDumps, fileName)
 }
 
 func doSupervise() {

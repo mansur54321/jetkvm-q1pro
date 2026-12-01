@@ -6,6 +6,9 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/guregu/null/v6"
@@ -22,9 +25,37 @@ const (
 )
 
 var (
-	networkManager *nmlite.NetworkManager
-	publicIPState  *myip.PublicIPState
+	networkManager  *nmlite.NetworkManager
+	publicIPState   *myip.PublicIPState
+	uplinkSigMu     sync.Mutex
+	lastUplinkSig   string
 )
+
+func currentUplinkSignature() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var parts []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			parts = append(parts, iface.Name+"="+ipNet.String())
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
 
 type RpcNetworkSettings struct {
 	types.NetworkConfig
@@ -107,6 +138,16 @@ func networkStateChanged(_ string, state types.InterfaceState) {
 	// always restart mDNS when the network state changes
 	if mDNS != nil {
 		restartMdns()
+	}
+	if isQ1Pro() && q1WireGuard != nil {
+		sig := currentUplinkSignature()
+		uplinkSigMu.Lock()
+		changed := lastUplinkSig != "" && sig != lastUplinkSig
+		lastUplinkSig = sig
+		uplinkSigMu.Unlock()
+		if changed {
+			q1WireGuard.Rebind()
+		}
 	}
 }
 

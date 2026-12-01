@@ -9,7 +9,7 @@ bwrap --unshare-user --uid 0 --gid 0 --cap-add CAP_NET_ADMIN --cap-add CAP_NET_R
     --tmpfs /tmp --bind "$work" "$work" --chdir "$work" --clearenv --setenv PATH /usr/bin \
     --setenv WORK "$work" -- /bin/sh -eu <<'TEST'
 umask 077
-ip link add wlan0 type dummy
+ip link add wlan0 type dummy 2>/dev/null || ip link add wlan0 type veth peer name wlan0p
 ip link set wlan0 up
 mkdir ctrl
 printf '%s\n' "ctrl_interface=$WORK/ctrl" update_config=1 >wifi.conf

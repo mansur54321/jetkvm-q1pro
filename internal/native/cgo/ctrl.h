@@ -62,6 +62,7 @@ int jetkvm_video_set_quality_factor(float quality_factor);
 float jetkvm_video_get_quality_factor();
 int jetkvm_video_set_codec_type(int codec_type);
 int jetkvm_video_get_codec_type();
+void jetkvm_video_request_keyframe();
 int jetkvm_video_set_edid(const char *edid_hex);
 char *jetkvm_video_get_edid_hex();
 char *jetkvm_video_log_status();

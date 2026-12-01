@@ -16,8 +16,8 @@ STOCK = [
     ("multitouch", 0, 0, 44, "a4dc1148211a3bf64ddd8d1467459ecad8d091afdbab7a1a04ae32125672a056"),
 ]
 JETKVM = [
-    ("keyboard", 1, 1, 8, "f3e62a32638f14efff361d5f49be6a23cce36f13ff900522aedd41935b3c3721"),
-    ("absolute mouse", 0, 2, 6, "31ed91fe5a53642cefa538d1376b92c2e6034e533648aa21a3d6ac156a8acb94"),
+    ("keyboard", 1, 1, 8, "0a6987000167ee1fb9bf0d6cbf55e8387abc73e79168d81dbe2e6874ce274f5c"),
+    ("absolute mouse", 0, 0, 6, "1af4097850c05cee00f1bc17c89bbd3b46cedfcba6073e1c3a8abdf3ecfa73ba"),
     ("relative mouse", 1, 2, 5, "92155ddf022d4091f5e15eea5871107cd6ff7a4e6ada0ef931bd14b86c5632d0"),
     ("wake", 0, 0, 1, "a003424f933a7c9fce0ae07b49c213ec6b9fe76b5ebd71dd906aaeba80c30ab6"),
 ]

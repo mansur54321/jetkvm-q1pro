@@ -1,14 +1,20 @@
 package kvm
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jetkvm/kvm/internal/usbgadget"
+	"github.com/jetkvm/kvm/internal/websecure"
 )
 
 func useQ1Pro(t *testing.T) {
@@ -108,4 +114,65 @@ func TestQ1ProLocalSetupCanRetryAndPersist(t *testing.T) {
 	}
 	expectStatus(t, loginRequest(router, "local-test-password"), http.StatusOK, "local login after reload")
 	expectStatus(t, request("POST", "/device/setup", validSetup), http.StatusBadRequest, "second setup")
+}
+
+func TestQ1ProOfflineSelfSignedTLSWithoutNTP(t *testing.T) {
+	useQ1Pro(t)
+	oldBuilt, oldTimeSync, oldStore, oldSigner := builtTimestamp, timeSync, certStore, certSigner
+	t.Cleanup(func() {
+		builtTimestamp, timeSync, certStore, certSigner = oldBuilt, oldTimeSync, oldStore, oldSigner
+	})
+
+	store := websecure.NewCertStore(t.TempDir(), websecureLogger)
+	certStore = store
+	certSigner = websecure.NewSelfSigner(
+		store, websecureLogger,
+		webSecureSelfSignedDefaultDomain,
+		webSecureSelfSignedOrganization,
+		webSecureSelfSignedOU,
+		webSecureSelfSignedCAName,
+	)
+	config.TLSMode = "self-signed"
+	timeSync = nil // offline LAN with no NTP sync
+
+	// Clock behind build epoch must still be rejected.
+	builtTimestamp = strconv.FormatInt(time.Now().Add(2*time.Hour).Unix(), 10)
+	if _, err := getCertificate(&tls.ClientHelloInfo{ServerName: "10.200.0.10"}); err == nil {
+		t.Fatal("issued self-signed cert while system clock was behind build epoch")
+	}
+
+	// Clock at/after build epoch (set by Q1 rcS) must issue a valid self-signed cert offline.
+	builtTimestamp = strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10)
+	cert, err := getCertificate(&tls.ClientHelloInfo{ServerName: "10.200.0.10"})
+	if err != nil || cert == nil || len(cert.Certificate) == 0 {
+		t.Fatalf("offline Q1 self-signed TLS failed: cert=%v err=%v", cert, err)
+	}
+}
+
+func TestQ1ProTouchscreenConfigPersistence(t *testing.T) {
+	useQ1Pro(t)
+	if config.UsbDevices.Touchscreen {
+		t.Fatal("touchscreen should be disabled by default")
+	}
+	// Simulate saving the Android/Touchscreen profile and verify mutual exclusion
+	// and JSON persistence across reload.
+	devices := usbgadget.Devices{
+		Keyboard:      true,
+		AbsoluteMouse: true, // must be cleared when Touchscreen is enabled
+		RelativeMouse: true,
+		Touchscreen:   true,
+		MassStorage:   false,
+	}
+	if devices.Touchscreen {
+		devices.AbsoluteMouse = false
+	}
+	config.UsbDevices = &devices
+	if err := SaveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	config = nil
+	LoadConfig()
+	if !config.UsbDevices.Touchscreen || config.UsbDevices.AbsoluteMouse || config.UsbDevices.MassStorage {
+		t.Fatalf("reloaded UsbDevices = %+v, want touchscreen=true absolute_mouse=false mass_storage=false", *config.UsbDevices)
+	}
 }

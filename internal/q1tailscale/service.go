@@ -151,6 +151,8 @@ func (s *Service) runProcess(ctx context.Context, controlURL string, ready func(
 	stateDir := filepath.Join(s.dir, "state")
 	cmd := exec.CommandContext(ctx, s.binary(), "--tun=userspace-networking", "--socket="+s.socket(),
 		"--statedir="+stateDir, "--state="+filepath.Join(stateDir, "tailscaled.state"), "--no-logs-no-support", "--port=0")
+	// Keep userspace tailscaled bounded on 256 MiB RV1106 boards alongside jetkvm_app and CMA.
+	cmd.Env = append(os.Environ(), "GOMEMLIMIT=40MiB")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 3 * time.Second

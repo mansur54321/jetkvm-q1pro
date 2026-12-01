@@ -16,7 +16,7 @@ from stock import convert, read_stock, VOLUME_SIZE
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = "arm-rockchip830-linux-uclibcgnueabihf"
 KERNEL = "5.10.160-android"
-SYSTEM_VERSION = "0.1.0-q1pro.4"
+SYSTEM_VERSION = "0.1.0-q1pro.20"
 ALSA = "usr/lib/libasound.so.2.0.0"
 FIRMWARE = ["lib/firmware/hpmcu_wrap.bin", "lib/firmware/lt7911d/lt7911d.bin"]
 BLE_TOOLS = ["usr/bin/bluetoothd", "usr/bin/hciattach", "usr/bin/dbus-daemon"]
@@ -55,10 +55,15 @@ def link(path, dest):
         path.symlink_to(dest)
 
 
-def install_runtime(root, sdk):
+def install_runtime(root, sdk_root):
     """Follow DT_NEEDED, the ELF interpreter and ALSA's explicit dlopen."""
+    sysroot = sdk_root/TOOLCHAIN/"sysroot"
+    strip_bin = sdk_root/"bin"/f"{TOOLCHAIN}-strip"
     pending = ["ld-uClibc.so.0"]
-    for path in (APP, ALSA, "usr/sbin/wpa_supplicant", "usr/bin/wpa_cli"):
+    scan_paths = [APP, ALSA, "usr/sbin/wpa_supplicant", "usr/bin/wpa_cli"]
+    if (root/"lib/libopus.so.0").is_file():
+        scan_paths.append("lib/libopus.so.0")
+    for path in scan_paths:
         pending.extend(needed(root/path))
     done = set()
     while pending:
@@ -66,13 +71,16 @@ def install_runtime(root, sdk):
         if soname in done:
             continue
         done.add(soname)
-        source = next((p for d in ["lib", "usr/lib"] if (p := sdk/d/soname).is_file()), None)
+        source = next((p for d in ["lib", "usr/lib"] if (p := sysroot/d/soname).is_file()), None)
         if source is None:
             raise RuntimeError(f"missing runtime dependency {soname}")
         resolved = source.resolve()
         target = root/"lib"/resolved.name
         if not target.exists():
             install(resolved, target, 0o755)
+            # Strip unneeded debug symbols from toolchain libraries (e.g. libgcc_s, libstdc++).
+            if strip_bin.is_file() and not resolved.name.startswith("ld-uClibc"):
+                run(strip_bin, "--strip-unneeded", target)
             pending.extend(needed(target))
         if soname != resolved.name:
             link(root/"lib"/soname, resolved.name)
@@ -119,7 +127,9 @@ def stage(args, root, work):
     link(root/"var/lib/dbus/machine-id", "/run/q1-ble/machine-id")
     install(HERE/"status-led.sh", root/"sbin/q1-status-led", 0o755)
     install(HERE/"wifi.modules", root/"etc/jetkvm-wifi-modules", 0o644)
-    install_runtime(root, args.sdk/TOOLCHAIN/"sysroot")
+    if args.opus:
+        install(args.opus, root/"lib/libopus.so.0", 0o755)
+    install_runtime(root, args.sdk)
     device_tree = root/"proc/device-tree"
     device_tree.mkdir()
     (device_tree/"compatible").write_bytes(b"oraybox,q1pro\0rockchip,rv1106\0")
@@ -199,6 +209,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ["mtd6", "sdk", "busybox", "dropbear", "wifi", "app", "output"]:
         p.add_argument("--"+name, type=Path, required=True)
+    p.add_argument("--opus", type=Path, default=None, help="Optional ARM libopus.so.0 for stereo Opus audio")
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".q1pro-", dir=args.output) as temp:

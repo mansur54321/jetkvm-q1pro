@@ -205,14 +205,19 @@ func (s *CertStore) ValidateAndSaveCertificate(hostname string, cert string, key
 
 	s.certLock.Lock()
 	s.certificates[hostname] = &tlsCert
+	s.saveCertificateLocked(hostname)
 	s.certLock.Unlock()
-
-	s.saveCertificate(hostname)
 
 	return nil, nil
 }
 
 func (s *CertStore) saveCertificate(hostname string) {
+	s.certLock.Lock()
+	defer s.certLock.Unlock()
+	s.saveCertificateLocked(hostname)
+}
+
+func (s *CertStore) saveCertificateLocked(hostname string) {
 	// check if certificate already exists
 	tlsCert := s.certificates[hostname]
 	if tlsCert == nil {

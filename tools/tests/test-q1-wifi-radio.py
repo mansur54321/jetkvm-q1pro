@@ -38,8 +38,8 @@ else
     wpa_supplicant -B -Dnl80211 -iwlan1 -c /run/ap.conf -f /run/ap/log
 fi
 wpa_supplicant -B -Dnl80211 -iwlan0 -c /run/test/wifi.conf -f /run/test/log
-for (( i=0; i<40; i++ )); do
-    if [[ -S /run/ap/ctrl/wlan1 ]]; then break; fi
+for (( i=0; i<60; i++ )); do
+    if [[ -S /run/ap/ctrl/wlan1 && -S /run/test/ctrl/wlan0 ]] && grep -q 'AP-ENABLED' /run/ap/log 2>/dev/null; then break; fi
     sleep .25
 done
 Q1_WIFI_SECURITY=$(cat /run/security) Q1_WIFI_TEST_DIR=/run/test Q1_WIFI_HWSIM=1 /wifi.test -test.v -test.run '^TestStationWithVirtualRadio$' -test.timeout=160s
@@ -68,7 +68,7 @@ def run_guest(kernel, work, security):
     root = work / "initramfs"
     for directory in ("bin", "dev", "sys", "proc", "mods", "run/ap", "run/test"):
         (root / directory).mkdir(parents=True)
-    for name in ("bash", "mount", "insmod", "ip", "wpa_supplicant", "wpa_cli", "sleep", "cat"):
+    for name in ("bash", "mount", "insmod", "ip", "wpa_supplicant", "wpa_cli", "sleep", "cat", "grep"):
         add_binary(root, name)
     (root / "init").write_text(INIT)
     (root / "init").chmod(0o755)

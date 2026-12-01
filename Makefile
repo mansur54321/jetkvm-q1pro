@@ -30,6 +30,9 @@ CMAKE_BUILD_TYPE ?= Release
 SIGNING_KEY_FPR ?=
 
 GO_BUILD_ARGS := -tags netgo,timetzdata,nomsgpack
+ifeq ($(HEADLESS), 1)
+	GO_BUILD_ARGS := $(GO_BUILD_ARGS),headless
+endif
 ifeq ($(ENABLE_SYNC_TRACE), 1)
 	GO_BUILD_ARGS := $(GO_BUILD_ARGS),synctrace
 endif
@@ -158,7 +161,14 @@ lint:
 check: lint test
 
 build_native:
-	@if [ "$(SKIP_NATIVE_IF_EXISTS)" = "1" ] && [ -f "internal/native/cgo/lib/libjknative.a" ]; then \
+	@if [ "$(HEADLESS)" = "1" ]; then \
+		if [ "$(SKIP_NATIVE_IF_EXISTS)" = "1" ] && [ -f "internal/native/cgo/lib/libjknative_headless.a" ]; then \
+			echo "libjknative_headless.a already exists, skipping native build..."; \
+		else \
+			echo "Building headless native (no LVGL)..."; \
+			BUILDKIT_PATH="$(BUILDKIT_PATH)" ./internal/native/cgo/build_headless.sh; \
+		fi; \
+	elif [ "$(SKIP_NATIVE_IF_EXISTS)" = "1" ] && [ -f "internal/native/cgo/lib/libjknative.a" ]; then \
 		echo "libjknative.a already exists, skipping native build..."; \
 	else \
 		echo "Building native..."; \
@@ -175,7 +185,7 @@ build_dev:
 		docker run --rm -v "$$(pwd):/build" \
 			-v go-mod-cache:/root/go/pkg/mod \
 			-v go-build-cache:/root/.cache/go-build \
-			$(DOCKER_BUILD_TAG) make _build_dev_inner VERSION_DEV=$(VERSION_DEV) SKIP_NATIVE_IF_EXISTS=$(SKIP_NATIVE_IF_EXISTS); \
+			$(DOCKER_BUILD_TAG) make _build_dev_inner VERSION_DEV=$(VERSION_DEV) HEADLESS=$(HEADLESS) SKIP_NATIVE_IF_EXISTS=$(SKIP_NATIVE_IF_EXISTS); \
 	else \
 		$(MAKE) _build_dev_inner VERSION_DEV=$(VERSION_DEV) SKIP_NATIVE_IF_EXISTS=$(SKIP_NATIVE_IF_EXISTS); \
 	fi
@@ -318,7 +328,7 @@ build_release:
 		docker run --rm -v "$$(pwd):/build" \
 			-v go-mod-cache:/root/go/pkg/mod \
 			-v go-build-cache:/root/.cache/go-build \
-			$(DOCKER_BUILD_TAG) make _build_release_inner VERSION=$(VERSION) SKIP_NATIVE_IF_EXISTS=$(SKIP_NATIVE_IF_EXISTS); \
+			$(DOCKER_BUILD_TAG) make _build_release_inner VERSION=$(VERSION) HEADLESS=$(HEADLESS) SKIP_NATIVE_IF_EXISTS=$(SKIP_NATIVE_IF_EXISTS); \
 	else \
 		$(MAKE) _build_release_inner VERSION=$(VERSION) SKIP_NATIVE_IF_EXISTS=$(SKIP_NATIVE_IF_EXISTS); \
 	fi

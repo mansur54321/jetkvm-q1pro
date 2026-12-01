@@ -14,7 +14,13 @@ mkdir -p /run/wpa_supplicant
 modules=/lib/modules/$(uname -r)
 while read -r mod; do
     if [ ! -d "/sys/module/$mod" ]; then
-        if ! insmod "$modules/$mod.ko"; then
+        extra=""
+        # Keep the AIC8800 radio out of deep power-save so Wi-Fi stays reachable
+        # for incoming ARP/HTTP/WireGuard after Ethernet is unplugged.
+        if [ "$mod" = "aic8800_fdrv" ]; then
+            extra="ps_on=0 dpsm=0"
+        fi
+        if ! insmod "$modules/$mod.ko" $extra && { [ -z "$extra" ] || ! insmod "$modules/$mod.ko"; }; then
             echo "Wi-Fi module failed: $mod" >&2
             sleep 10
             exit 1
@@ -23,6 +29,19 @@ while read -r mod; do
 done </etc/jetkvm-wifi-modules
 while [ ! -e /sys/class/net/wlan0 ]; do sleep 2; done
 ip link set wlan0 up
+# If aic8800 misses the initial boot scan during SDIO firmware bring-up, nudge
+# wpa_supplicant once after 12s so saved networks associate without waiting for
+# exponential scan backoff.
+(
+    sleep 12
+    if [ -S /run/wpa_supplicant/wlan0 ]; then
+        st=$(wpa_cli -p /run/wpa_supplicant -i wlan0 status 2>/dev/null || true)
+        case "$st" in
+            *wpa_state=COMPLETED*) ;;
+            *) wpa_cli -p /run/wpa_supplicant -i wlan0 scan >/dev/null 2>&1 || true ;;
+        esac
+    fi
+) &
 # Delay a retry if the interface disappears while wpa_supplicant is running.
 /usr/sbin/wpa_supplicant -Dnl80211 -i wlan0 -c "$conf" || true
 sleep 5

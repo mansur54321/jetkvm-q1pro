@@ -11,7 +11,7 @@ mkdir -p "$work/root/modules" "$work/root/tmp"
 cd "$root"
 CGO_ENABLED=0 go test -c -o "$work/root/check" ./internal/usbgadget
 CGO_ENABLED=0 go build -o "$work/root/init" ./tools/q1pro-usb/guest
-for name in dummy_hcd libcomposite usb_f_mass_storage usb_f_hid usbhid hid_generic usb_storage sd_mod sr_mod; do
+for name in dummy_hcd libcomposite usb_f_mass_storage usb_f_hid usbhid hid_generic hid_multitouch usb_storage sd_mod sr_mod; do
     modprobe -S "$release" --show-depends "$name"
 done >"$work/deps"
 awk '$1=="insmod" && !seen[$2]++ {print $2}' "$work/deps" | while read -r module; do

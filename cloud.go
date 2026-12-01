@@ -476,6 +476,10 @@ func handleSessionRequest(
 
 	sd, err := session.ExchangeOffer(req.Sd)
 	if err != nil {
+		session.close()
+		if session.peerConnection != nil {
+			_ = session.peerConnection.Close()
+		}
 		_ = wsjson.Write(context.Background(), c, gin.H{"error": err})
 		return err
 	}

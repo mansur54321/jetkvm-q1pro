@@ -24,6 +24,7 @@ mount -t configfs configfs /sys/kernel/config || echo "USB configfs unavailable.
 mount -t debugfs -o ro,nosuid,nodev,noexec,mode=0700 debugfs /sys/kernel/debug || echo "DWC3 register status unavailable." >&2
 [ "$(cat /sys/class/ubi/ubi0_1/name)" = rootfs_data ]
 mount -t ubifs ubi0:rootfs_data /mnt/data
+mount -o remount,noatime /mnt/data 2>/dev/null || true
 # Keep existing UBI user data separate from the JetKVM application directory.
 [ ! -L /mnt/data/jetkvm-q1pro ]
 mkdir -p /mnt/data/jetkvm-q1pro
@@ -38,7 +39,33 @@ echo '127.0.0.1 localhost jetkvm-q1pro' >/run/hosts
 : >/run/resolv.conf
 hostname jetkvm-q1pro
 ip link set lo up
+eth0_random=0
+if [ -r /sys/class/net/eth0/addr_assign_type ] && [ "$(cat /sys/class/net/eth0/addr_assign_type)" = "1" ]; then
+    eth0_random=1
+elif [ -r /sys/class/net/eth0/address ]; then
+    # RV1106 stmmac calls eth_random_addr() leaving addr_assign_type=0, but
+    # sets the IEEE locally-administered bit (0x02) on the first octet.
+    case "$(cat /sys/class/net/eth0/address)" in
+        ?[2367abefABEF]:*) eth0_random=1 ;;
+    esac
+fi
+if [ "$eth0_random" = 1 ]; then
+    serial=$(awk '/^Serial[[:space:]]*:/ {print $3; exit}' /proc/cpuinfo 2>/dev/null || true)
+    mac=$(echo "$serial" | awk '/^[0-9a-fA-F]{10,}$/ && !/^0+$/ && !/^[fF]+$/ { s=tolower(substr($0, length($0)-9, 10)); printf "02:%s:%s:%s:%s:%s\n", substr(s,1,2), substr(s,3,2), substr(s,5,2), substr(s,7,2), substr(s,9,2) }')
+    if [ -n "$mac" ]; then
+        ip link set dev eth0 address "$mac" || true
+    fi
+fi
 ip link set eth0 up || echo "Ethernet interface unavailable." >&2
+# Give WebRTC / WireGuard UDP bursts headroom without reserving idle RAM.
+for p in /proc/sys/net/core/rmem_max /proc/sys/net/core/wmem_max; do
+    if [ -w "$p" ]; then echo 1048576 >"$p" || true; fi
+done
+# Keep the RV1106 USB2 OTG PHY locked in peripheral mode so dual-role USB-C
+# phones (Android/iOS) never confuse it into USB Host mode.
+if [ -w /sys/devices/platform/ff3e0000.usb2-phy/otg_mode ]; then
+    echo peripheral >/sys/devices/platform/ff3e0000.usb2-phy/otg_mode || true
+fi
 modules=/lib/modules/$(uname -r)
 while read -r name args; do
     [ -n "$name" ] || continue

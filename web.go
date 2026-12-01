@@ -503,13 +503,14 @@ func handleWebRTCSignalWsMessages(
 
 			l.Info().Str("data", fmt.Sprintf("%v", candidate)).Msg("unmarshalled incoming ICE candidate")
 
-			if currentSession == nil {
+			sess := getCurrentSession()
+			if sess == nil || sess.peerConnection == nil {
 				l.Warn().Msg("no current session, skipping incoming ICE candidate")
 				continue
 			}
 
 			l.Info().Str("data", fmt.Sprintf("%v", candidate)).Msg("adding incoming ICE candidate to current session")
-			if err = currentSession.peerConnection.AddICECandidate(candidate); err != nil {
+			if err = sess.peerConnection.AddICECandidate(candidate); err != nil {
 				l.Warn().Str("error", err.Error()).Msg("failed to add incoming ICE candidate to our peer connection")
 			}
 		}
@@ -708,6 +709,7 @@ const webReadHeaderTimeout = 10 * time.Second
 func RunWebServer() {
 	r := setupRouter()
 	if isQ1Pro() && !config.LocalLoopbackOnly {
+		syncQ1WireGuardTLS()
 		go q1WireGuard.Run(appCtx, r.Handler())
 	}
 	go runLocalAuthExpirySweeper()

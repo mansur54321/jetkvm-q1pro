@@ -148,12 +148,14 @@ def trial(work, args):
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar)
     )
+    prev_ver = json.loads((r3 / "manifest.json").read_text())["system"]
+    next_ver = json.loads((r4 / "manifest.json").read_text())["system"]
     prev_meta = None
     for phase, ver in [
-        ("injected", "0.1.0-q1pro.3"),
-        ("r3-to-r4", "0.1.0-q1pro.3"),
-        ("r4-to-r3", "0.1.0-q1pro.4"),
-        ("final", "0.1.0-q1pro.3"),
+        ("injected", prev_ver),
+        ("r3-to-r4", prev_ver),
+        ("r4-to-r3", next_ver),
+        ("final", prev_ver),
     ]:
         disk = work / (
             ("r4-to-r3" if phase in ("r4-to-r3", "final") else "r3-to-r4") + ".ext4"

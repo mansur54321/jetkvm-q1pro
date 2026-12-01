@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -26,7 +27,6 @@ import (
 	"github.com/pion/ice/v4"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 type Settings struct {
@@ -55,19 +55,28 @@ type saved struct {
 }
 
 type Manager struct {
-	mu        sync.Mutex
-	path      string
-	handler   http.Handler
-	config    *saved
-	active    *tunnel
-	lastError string
+	mu          sync.Mutex
+	path        string
+	handler     http.Handler
+	tlsConfig   *tls.Config
+	config      *saved
+	active      *tunnel
+	lastError   string
+	rebindTimer *time.Timer
 }
 
 type tunnel struct {
-	device   *device.Device
-	mux      ice.UDPMux
-	server   *http.Server
-	listener net.Listener
+	device      *device.Device
+	stack       *batchedNetTUN
+	address     netip.Addr
+	handler     http.Handler
+	mux         ice.UDPMux
+	server      *http.Server
+	listener    net.Listener
+	tlsMu       sync.Mutex
+	tlsServer   *http.Server
+	tlsListener net.Listener
+	tlsError    string
 }
 
 func New(path string) *Manager { return &Manager{path: path} }
@@ -166,7 +175,7 @@ func (m *Manager) Status() (Status, error) {
 	return st, nil
 }
 
-func start(ctx context.Context, cfg saved, handler http.Handler) (*tunnel, error) {
+func start(ctx context.Context, cfg saved, handler http.Handler, tlsCfg *tls.Config) (*tunnel, error) {
 	address, err := netip.ParseAddr(cfg.Address)
 	if err != nil || !address.IsGlobalUnicast() || address.Is4In6() {
 		return nil, errors.New("enter the assigned WireGuard host IP without a subnet mask")
@@ -210,12 +219,12 @@ func start(ctx context.Context, cfg saved, handler http.Handler) (*tunnel, error
 	if mtu == 0 {
 		mtu = 1280
 	}
-	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{address}, nil, mtu)
+	tun, stack, err := createBatchedNetTUN([]netip.Addr{address}, mtu)
 	if err != nil {
 		return nil, fmt.Errorf("create WireGuard network: %w", err)
 	}
 	wg := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
-	t := &tunnel{device: wg}
+	t := &tunnel{device: wg, stack: stack, address: address, handler: handler}
 	ok := false
 	defer func() {
 		if !ok {
@@ -253,8 +262,105 @@ func start(ctx context.Context, cfg saved, handler http.Handler) (*tunnel, error
 		return context.WithValue(ctx, muxContextKey{}, t.mux)
 	}}
 	go func() { _ = t.server.Serve(t.listener) }()
+	if tlsCfg != nil {
+		// Do not tear down the whole WireGuard tunnel if optional HTTPS (:443)
+		// binding fails; keep VPN + HTTP (:80) reachable and surface the warning.
+		if err := t.applyTLS(tlsCfg); err != nil {
+			t.tlsError = err.Error()
+		}
+	}
 	ok = true
 	return t, nil
+}
+
+func (t *tunnel) applyTLS(tlsCfg *tls.Config) error {
+	t.tlsMu.Lock()
+	defer t.tlsMu.Unlock()
+
+	if t.tlsServer != nil {
+		_ = t.tlsServer.Close()
+		t.tlsServer = nil
+	}
+	if t.tlsListener != nil {
+		_ = t.tlsListener.Close()
+		t.tlsListener = nil
+	}
+	if tlsCfg == nil {
+		return nil
+	}
+
+	rawLn, err := t.stack.ListenTCPAddrPort(netip.AddrPortFrom(t.address, 443))
+	if err != nil {
+		return err
+	}
+	ln := tls.NewListener(rawLn, tlsCfg.Clone())
+	srv := &http.Server{
+		Handler:           t.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, muxContextKey{}, t.mux)
+		},
+	}
+	t.tlsListener = ln
+	t.tlsServer = srv
+	go func() { _ = srv.Serve(ln) }()
+	return nil
+}
+
+// SetTLSConfig enables or disables HTTPS (port 443) over the WireGuard tunnel.
+func (m *Manager) SetTLSConfig(tlsCfg *tls.Config) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tlsConfig = tlsCfg
+	if m.active != nil {
+		return m.active.applyTLS(tlsCfg)
+	}
+	return nil
+}
+
+// Rebind schedules a debounced WireGuard UDP socket refresh after an uplink
+// failover (e.g., Ethernet unplugged -> Wi-Fi) so outbound handshakes switch
+// immediately without churning sockets during DHCP/link flaps.
+// If BindUpdate fails, tear down the broken tunnel so Run() recreates it cleanly
+// instead of leaving a socketless tunnel marked active.
+func (m *Manager) Rebind() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.active == nil {
+		m.mu.Unlock()
+		return
+	}
+	if m.rebindTimer != nil {
+		m.rebindTimer.Reset(1500 * time.Millisecond)
+		m.mu.Unlock()
+		return
+	}
+	m.rebindTimer = time.AfterFunc(1500*time.Millisecond, m.rebindNow)
+	m.mu.Unlock()
+}
+
+func (m *Manager) rebindNow() {
+	m.mu.Lock()
+	m.rebindTimer = nil
+	active := m.active
+	m.mu.Unlock()
+	if active == nil || active.device == nil {
+		return
+	}
+	if err := active.device.BindUpdate(); err != nil {
+		m.mu.Lock()
+		if m.active == active {
+			m.active.close()
+			m.active = nil
+			m.lastError = err.Error()
+		}
+		m.mu.Unlock()
+		return
+	}
+	// Nudge peers with an immediate keepalive over the refreshed UDP socket.
+	active.device.SendKeepalivesToPeersWithCurrentKeypair()
 }
 
 type muxContextKey struct{}
@@ -265,6 +371,7 @@ func MediaMux(ctx context.Context) ice.UDPMux {
 }
 
 func (t *tunnel) close() {
+	_ = t.applyTLS(nil)
 	if t.server != nil {
 		_ = t.server.Close()
 	}
@@ -293,12 +400,16 @@ func (m *Manager) Run(ctx context.Context, handler http.Handler) {
 		if err != nil {
 			m.lastError = err.Error()
 		} else if m.active != nil {
-			m.lastError = ""
+			m.lastError = m.active.tlsError
 		}
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			m.mu.Lock()
+			if m.rebindTimer != nil {
+				m.rebindTimer.Stop()
+				m.rebindTimer = nil
+			}
 			if m.active != nil {
 				m.active.close()
 				m.active = nil
@@ -313,7 +424,7 @@ func (m *Manager) Run(ctx context.Context, handler http.Handler) {
 func (m *Manager) startWithTimeout(ctx context.Context, cfg saved) (*tunnel, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	return start(ctx, cfg, m.handler)
+	return start(ctx, cfg, m.handler, m.tlsConfig)
 }
 func (m *Manager) Update(settings Settings) error {
 	m.mu.Lock()

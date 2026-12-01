@@ -42,8 +42,9 @@ FetchContent_MakeAvailable(lvgl)
 # Get source files, excluding CMake generated files
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS "*.c" "ui/*.c")
 list(FILTER sources EXCLUDE REGEX "^${CMAKE_CURRENT_BINARY_DIR}/")
-# Exclude main.c from library sources (it's used for the binary target)
+# Exclude main.c and headless ctrl from the full LVGL library target
 list(FILTER sources EXCLUDE REGEX "main\\.c$")
+list(FILTER sources EXCLUDE REGEX "ctrl_headless\\.c$")
 
 add_library(jknative STATIC ${sources} ${CMAKE_CURRENT_SOURCE_DIR}/ctrl.h)
 

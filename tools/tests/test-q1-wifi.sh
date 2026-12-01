@@ -8,7 +8,7 @@ bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid --die-with-pare
     --cap-add CAP_NET_ADMIN --cap-add CAP_NET_RAW --ro-bind / / --proc /proc --dev /dev \
     --tmpfs /run --tmpfs /tmp --bind "$work" "$work" --chdir "$work" \
     --setenv Q1_WIFI_TEST_DIR "$work" -- /bin/sh -ec '
-        ip link add wlan0 type dummy
+        ip link add wlan0 type dummy 2>/dev/null || ip link add wlan0 type veth peer name wlan0p
         ip link set wlan0 up
         umask 077
         printf "ctrl_interface=%s/ctrl\nupdate_config=1\n" "$PWD" > wifi.conf
