@@ -75,7 +75,10 @@ func runAudioCapture(ctx context.Context, track *webrtc.TrackLocalStaticSample, 
 	defer close(stopped)
 
 	codec := audio.CodecPCMU
-	if strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeG722) {
+	switch {
+	case strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus):
+		codec = audio.CodecOpus
+	case strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeG722):
 		codec = audio.CodecG722
 	}
 
@@ -93,6 +96,7 @@ func runAudioCapture(ctx context.Context, track *webrtc.TrackLocalStaticSample, 
 	lastPeriod := lastPacket
 	displayPort := isQ1Pro()
 	consecutiveErrors := 0
+	hadAudioIdle := false
 
 	for {
 		select {
@@ -103,6 +107,7 @@ func runAudioCapture(ctx context.Context, track *webrtc.TrackLocalStaticSample, 
 
 		payload, err := capture.ReadEncoded(codec)
 		if err != nil {
+			hadAudioIdle = true
 			if errors.Is(err, audio.ErrNoAudioData) && displayPort && time.Since(lastPeriod) > 4*time.Second {
 				// A lost DP audio clock can leave the PCM open without an XRUN.
 				err = errors.New("no DisplayPort capture periods for four seconds")
@@ -142,10 +147,16 @@ func runAudioCapture(ctx context.Context, track *webrtc.TrackLocalStaticSample, 
 
 		now := time.Now()
 		lastPeriod = now
-		if gap := rtpclock.SilenceGap(now.Sub(lastPacket), sample.Duration); gap > 0 {
-			if err := track.WriteSample(media.Sample{Duration: gap}); err != nil {
-				audioLogger.Warn().Err(err).Msg("audio clock step failed")
+		// Only step the audio RTP clock after an actual ALSA idle/XRUN gap, never
+		// when draining continuous buffered PCM periods after a transient CPU stall
+		// (which would otherwise inject false silence gaps into unbroken audio).
+		if hadAudioIdle {
+			if gap := rtpclock.SilenceGap(now.Sub(lastPacket), sample.Duration); gap > 0 {
+				if err := track.WriteSample(media.Sample{Duration: gap}); err != nil {
+					audioLogger.Warn().Err(err).Msg("audio clock step failed")
+				}
 			}
+			hadAudioIdle = false
 		}
 		lastPacket = now
 

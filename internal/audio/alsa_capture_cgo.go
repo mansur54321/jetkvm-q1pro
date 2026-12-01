@@ -250,25 +250,36 @@ static int jk_resume_capture(jk_alsa_capture *capture, int error) {
 }
 
 static int jk_alsa_capture_read(jk_alsa_capture *capture, void *buffer, unsigned long frames) {
-	int wait_rc = jk_alsa.pcm_wait(capture->pcm, 100);
-	if (wait_rc == 0) {
-		return 0;
-	}
-	if (wait_rc < 0) {
-		return jk_resume_capture(capture, wait_rc);
-	}
+	unsigned long got = 0;
+	unsigned int frame_bytes = capture->channels * sizeof(int16_t);
+	uint8_t *dst = (uint8_t *)buffer;
+	int eagain_spins = 0;
 
-	snd_pcm_sframes_t rc = jk_alsa.pcm_readi(capture->pcm, buffer, frames);
-	if (rc >= 0) {
-		return (int)rc;
-	}
+	while (got < frames) {
+		int wait_rc = jk_alsa.pcm_wait(capture->pcm, 100);
+		if (wait_rc == 0) {
+			return 0;
+		}
+		if (wait_rc < 0) {
+			return jk_resume_capture(capture, wait_rc);
+		}
 
-	if (rc == -EAGAIN) {
-		jk_alsa.pcm_wait(capture->pcm, 100);
-		return 0;
+		snd_pcm_sframes_t rc = jk_alsa.pcm_readi(capture->pcm, dst + got * frame_bytes, frames - got);
+		if (rc > 0) {
+			got += (unsigned long)rc;
+			eagain_spins = 0;
+			continue;
+		}
+		if (rc == 0 || rc == -EAGAIN) {
+			if (got == 0 || ++eagain_spins >= 8) {
+				jk_alsa.pcm_wait(capture->pcm, 100);
+				return 0;
+			}
+			continue;
+		}
+		return jk_resume_capture(capture, (int)rc);
 	}
-
-	return jk_resume_capture(capture, (int)rc);
+	return (int)got;
 }
 
 static void jk_alsa_capture_close(jk_alsa_capture *capture) {
@@ -285,16 +296,21 @@ import "C"
 
 import (
 	"fmt"
+	"time"
 	"unsafe"
 )
 
 type ALSACapture struct {
 	handle      unsafe.Pointer
+	rawPCM16    []int16
 	pcm16       []int16
+	resampler   *stereoResampler
 	pcmu        []byte
 	g722        []byte
+	opus        []byte
 	mono16k     []int16
 	g722Encoder *G722Encoder
+	opusEncoder *OpusEncoder
 }
 
 func OpenALSACapture(device string) (*ALSACapture, error) {
@@ -302,13 +318,15 @@ func OpenALSACapture(device string) (*ALSACapture, error) {
 	defer C.free(unsafe.Pointer(cDevice))
 
 	errBuf := make([]byte, 256)
+	// Use 16 periods (320 ms at 48 kHz / 960 frames) so single-core RV1106
+	// video IDR bursts or WireGuard TX spikes never trigger ALSA XRUN overruns.
 	handle := C.jk_alsa_capture_open(
 		cDevice,
 		C.int(C.JK_SND_PCM_FORMAT_S16_LE),
 		C.uint(CaptureSampleRate),
 		C.uint(CaptureChannels),
 		C.ulong(CaptureFrameSize),
-		C.uint(4),
+		C.uint(16),
 		(*C.char)(unsafe.Pointer(&errBuf[0])),
 		C.int(len(errBuf)),
 	)
@@ -318,11 +336,14 @@ func OpenALSACapture(device string) (*ALSACapture, error) {
 
 	capture := &ALSACapture{
 		handle:      unsafe.Pointer(handle),
+		rawPCM16:    make([]int16, CaptureFrameSize*CaptureChannels),
+		pcm16:       make([]int16, CaptureFrameSize*CaptureChannels),
+		resampler:   newStereoResampler(CaptureSampleRate),
 		pcmu:        make([]byte, PCMUFrameSize),
 		g722:        make([]byte, G722EncodedFrameSize),
+		opus:        make([]byte, OpusMaxPacketBytes),
 		mono16k:     make([]int16, G722InputFrameSize),
 		g722Encoder: NewG722Encoder(),
-		pcm16:       make([]int16, CaptureFrameSize*CaptureChannels),
 	}
 	return capture, nil
 }
@@ -333,6 +354,8 @@ func (c *ALSACapture) ReadEncoded(codec Codec) ([]byte, error) {
 	}
 
 	switch codec {
+	case CodecOpus:
+		return c.encodeOpus()
 	case CodecG722:
 		return c.encodeG722(), nil
 	case CodecPCMU:
@@ -342,22 +365,36 @@ func (c *ALSACapture) ReadEncoded(codec Codec) ([]byte, error) {
 	}
 }
 
-// readPCM fills c.pcm16 with exactly CaptureFrameSize stereo frames from ALSA.
-// Returns ErrNoAudioData on a short or empty read so the caller emits no frame
-// for this cycle (the encoders depend on the full buffer being valid).
+// readPCM fills c.pcm16 with exactly CaptureFrameSize stereo frames at 48 kHz.
+// Because HDMI/I2S slave sources (e.g. iPadOS via LT7911D) frequently clock
+// 44.1 kHz into ALSA while rockchip_dpin reports 48 kHz, stereoResampler tracks
+// the true incoming cadence and resamples smoothly to 48 kHz so WebRTC receives
+// an unbroken 50.00 pkt/s stream with accurate pitch and zero periodic underruns.
 func (c *ALSACapture) readPCM() error {
-	rc := C.jk_alsa_capture_read(
-		(*C.jk_alsa_capture)(c.handle),
-		unsafe.Pointer(&c.pcm16[0]),
-		C.ulong(CaptureFrameSize),
-	)
-	if rc < 0 {
-		return fmt.Errorf("snd_pcm_readi: %d", int(rc))
+	if c.resampler.popFrame(c.pcm16) {
+		return nil
 	}
-	if int(rc) < CaptureFrameSize {
-		return ErrNoAudioData
+	for tries := 0; tries < 4; tries++ {
+		rc := C.jk_alsa_capture_read(
+			(*C.jk_alsa_capture)(c.handle),
+			unsafe.Pointer(&c.rawPCM16[0]),
+			C.ulong(CaptureFrameSize),
+		)
+		if rc < 0 {
+			c.resampler.resetClock()
+			return fmt.Errorf("snd_pcm_readi: %d", int(rc))
+		}
+		if int(rc) < CaptureFrameSize {
+			c.resampler.resetClock()
+			return ErrNoAudioData
+		}
+		c.resampler.observePeriod(time.Now(), CaptureFrameSize)
+		c.resampler.push(c.rawPCM16)
+		if c.resampler.popFrame(c.pcm16) {
+			return nil
+		}
 	}
-	return nil
+	return ErrNoAudioData
 }
 
 // encodePCMU downsamples 48 kHz stereo to 8 kHz mono (6 stereo pairs → 1
@@ -393,7 +430,28 @@ func (c *ALSACapture) encodeG722() []byte {
 	return c.g722[:n]
 }
 
+// encodeOpus encodes the captured 48 kHz stereo PCM directly with libopus,
+// preserving full 20 kHz stereo bandwidth without downsampling or mono downmix.
+func (c *ALSACapture) encodeOpus() ([]byte, error) {
+	if c.opusEncoder == nil {
+		enc, err := NewOpusEncoder(OpusSampleRate, OpusChannels, OpusBitrate)
+		if err != nil {
+			return nil, err
+		}
+		c.opusEncoder = enc
+	}
+	n, err := c.opusEncoder.Encode(c.opus, c.pcm16)
+	if err != nil {
+		return nil, err
+	}
+	return c.opus[:n], nil
+}
+
 func (c *ALSACapture) Close() error {
+	if c.opusEncoder != nil {
+		c.opusEncoder.Close()
+		c.opusEncoder = nil
+	}
 	if c.handle != nil {
 		C.jk_alsa_capture_close((*C.jk_alsa_capture)(c.handle))
 		c.handle = nil
