@@ -164,7 +164,7 @@ func TestDisposableDummyHCD(t *testing.T) {
 		}
 		iface := filepath.Dir(hid)
 		expectedSize := map[string]int{"keyboard": 8, "relative": 5, "absolute": 6, "wake": 1}[name]
-		protocols := map[string]string{"keyboard": "01/01", "relative": "01/02", "absolute": "00/02", "wake": "00/00"}
+		protocols := map[string]string{"keyboard": "01/01", "relative": "01/02", "absolute": "00/00", "wake": "00/00"}
 		if got := read(filepath.Join(iface, "bInterfaceSubClass")) + "/" + read(filepath.Join(iface, "bInterfaceProtocol")); got != protocols[name] {
 			t.Fatalf("%s protocol: %s", name, got)
 		}
@@ -287,4 +287,86 @@ func TestDisposableDummyHCD(t *testing.T) {
 		return false
 	})
 	t.Logf("HTTP download to local storage; host SCSI read all %d bytes of the attached image", len(contents))
+
+	// Switch to the Android/Touchscreen HID-only profile and verify the real
+	// Linux hid-multitouch driver binds and delivers BTN_TOUCH + ABS_X/Y events.
+	g.SetGadgetDevices(&Devices{
+		Keyboard:      true,
+		RelativeMouse: true,
+		Touchscreen:   true,
+	})
+	if err := g.UpdateGadgetConfig(); err != nil {
+		t.Fatalf("switch to Android/Touchscreen profile: %v", err)
+	}
+	var touchNode string
+	wait("host-side hid-multitouch touchscreen", func() bool {
+		paths, _ := filepath.Glob("/sys/class/hidraw/*/device")
+		for _, path := range paths {
+			d, err := os.ReadFile(filepath.Join(path, "report_descriptor"))
+			if err == nil && bytes.Equal(d, touchscreenReportDesc) {
+				if evs, _ := filepath.Glob(filepath.Join(path, "input/input*/event*")); len(evs) == 1 {
+					touchNode = path
+					return true
+				}
+			}
+		}
+		return false
+	})
+	touchDriverLink, _ := filepath.EvalSymlinks(filepath.Join(touchNode, "driver"))
+	touchDriver := filepath.Base(touchDriverLink)
+	if touchDriver != "hid-multitouch" {
+		t.Fatalf("touchscreen bound to %q, want hid-multitouch", touchDriver)
+	}
+	touchEvents, _ := filepath.Glob(filepath.Join(touchNode, "input/input*/event*"))
+	touchFd, err := unix.Open("/dev/input/"+filepath.Base(touchEvents[0]), unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(touchFd) })
+	const btnTouch = 330
+	if err := g.TouchscreenReport(1234, 5678, true); err != nil {
+		t.Fatal(err)
+	}
+	assertEvent(touchFd, unix.EV_KEY, btnTouch, 1)
+	assertEvent(touchFd, unix.EV_ABS, axisX, 1234)
+	assertEvent(touchFd, unix.EV_ABS, axisY, 5678)
+	if err := g.TouchscreenReport(1234, 5678, false); err != nil {
+		t.Fatal(err)
+	}
+	assertEvent(touchFd, unix.EV_KEY, btnTouch, 0)
+	t.Logf("Android/Touchscreen profile bound %s and delivered BTN_TOUCH=1, ABS_X=1234, ABS_Y=5678, BTN_TOUCH=0", touchDriver)
+
+	// Round-trip back to the default desktop profile and verify absolute_mouse
+	// re-binds cleanly on hid.usb1 and delivers EV_ABS coordinates again.
+	_ = unix.Close(touchFd)
+	g.SetGadgetDevices(&defaultUsbGadgetDevices)
+	if err := g.UpdateGadgetConfig(); err != nil {
+		t.Fatalf("round-trip back to desktop profile: %v", err)
+	}
+	var absNode string
+	wait("host-side absolute mouse after round-trip", func() bool {
+		paths, _ := filepath.Glob("/sys/class/hidraw/*/device")
+		for _, path := range paths {
+			d, err := os.ReadFile(filepath.Join(path, "report_descriptor"))
+			if err == nil && bytes.Equal(d, absoluteMouseCombinedReportDesc) {
+				if evs, _ := filepath.Glob(filepath.Join(path, "input/input*/event*")); len(evs) == 1 {
+					absNode = path
+					return true
+				}
+			}
+		}
+		return false
+	})
+	absEvents, _ := filepath.Glob(filepath.Join(absNode, "input/input*/event*"))
+	absFd, err := unix.Open("/dev/input/"+filepath.Base(absEvents[0]), unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(absFd) })
+	if err := g.AbsMouseReport(3333, 4444, 0); err != nil {
+		t.Fatal(err)
+	}
+	assertEvent(absFd, unix.EV_ABS, axisX, 3333)
+	assertEvent(absFd, unix.EV_ABS, axisY, 4444)
+	t.Log("Round-trip back to desktop absolute_mouse delivered ABS_X=3333, ABS_Y=4444")
 }

@@ -20,6 +20,7 @@ import (
 type Devices struct {
 	AbsoluteMouse bool `json:"absolute_mouse"`
 	RelativeMouse bool `json:"relative_mouse"`
+	Touchscreen   bool `json:"touchscreen"`
 	Keyboard      bool `json:"keyboard"`
 	MassStorage   bool `json:"mass_storage"`
 	SerialConsole bool `json:"serial_console"`
@@ -89,9 +90,14 @@ type UsbGadget struct {
 	absMouseButtons uint8
 	absMouseX       int
 	absMouseY       int
-	relMouseHidFile *os.File
-	relMouseLock    sync.Mutex
-	relMouseButtons uint8
+	relMouseHidFile    *os.File
+	relMouseLock       sync.Mutex
+	relMouseButtons    uint8
+	touchscreenHidFile *os.File
+	touchscreenLock    sync.Mutex
+	touchscreenDown    bool
+	touchscreenX       int
+	touchscreenY       int
 
 	keyboardState byte          // keyboard latched state (NumLock, CapsLock, ScrollLock, Compose, Kana)
 	keysDownState KeysDownState // keyboard dynamic state (modifier keys and pressed keys)
@@ -103,7 +109,8 @@ type UsbGadget struct {
 	keyboardStateCtx    context.Context
 	keyboardStateCancel context.CancelFunc
 
-	enabledDevices Devices
+	enabledDevices   Devices
+	publishedDevices atomic.Pointer[Devices]
 
 	strictMode bool // only intended for testing for now
 
@@ -184,6 +191,7 @@ func newUsbGadget(name, controller string, configMap map[string]gadgetConfigItem
 		wakeHidLock:          sync.Mutex{},
 		absMouseLock:         sync.Mutex{},
 		relMouseLock:         sync.Mutex{},
+		touchscreenLock:      sync.Mutex{},
 		txLock:               sync.Mutex{},
 		keyboardStateCtx:     keyboardCtx,
 		keyboardStateCancel:  keyboardCancel,
@@ -200,6 +208,8 @@ func newUsbGadget(name, controller string, configMap map[string]gadgetConfigItem
 
 		absMouseAccumulatedWheelY: 0,
 	}
+	devCopy := *enabledDevices
+	g.publishedDevices.Store(&devCopy)
 	if controller != "" {
 		g.controllerDevice = controller
 		g.waitingForUDC.Store(true)
@@ -258,6 +268,10 @@ func (u *UsbGadget) Close() error {
 		u.relMouseHidFile.Close()
 		u.relMouseHidFile = nil
 	}
+	if u.touchscreenHidFile != nil {
+		u.touchscreenHidFile.Close()
+		u.touchscreenHidFile = nil
+	}
 
 	return nil
 }
@@ -287,6 +301,13 @@ func (u *UsbGadget) ResetHIDFiles() {
 		u.relMouseHidFile = nil
 	}
 	unlockWithLog(&u.relMouseLock, u.log, "relMouseHidFile reset")
+
+	u.touchscreenLock.Lock()
+	if u.touchscreenHidFile != nil {
+		u.touchscreenHidFile.Close()
+		u.touchscreenHidFile = nil
+	}
+	unlockWithLog(&u.touchscreenLock, u.log, "touchscreenHidFile reset")
 
 	u.clearHidWriteTimeoutStreaks()
 }

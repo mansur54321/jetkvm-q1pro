@@ -89,3 +89,20 @@ func TestWheelReport(t *testing.T) {
 		})
 	}
 }
+
+func TestMouseReportLengthAndSignedness(t *testing.T) {
+	for _, bad := range [][]byte{{}, {0x01}, {0x01, 0x02}, {0x01, 0x02, 0x03, 0x04}} {
+		m := Message{t: TypeMouseReport, d: bad}
+		if _, err := m.MouseReport(); err == nil {
+			t.Fatalf("MouseReport(len=%d) expected error, got nil", len(bad))
+		}
+	}
+	m := Message{t: TypeMouseReport, d: []byte{0x81, 0x7f, 0x05}}
+	got, err := m.MouseReport()
+	if err != nil {
+		t.Fatalf("MouseReport valid failed: %v", err)
+	}
+	if got.DX != -127 || got.DY != 127 || got.Button != 5 {
+		t.Fatalf("MouseReport = %+v, want DX=-127 DY=127 Button=5", got)
+	}
+}

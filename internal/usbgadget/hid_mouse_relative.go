@@ -80,22 +80,29 @@ func (u *UsbGadget) relMouseWriteHidFile(data []byte) error {
 		}
 	}
 
-	_, err := u.writeWithTimeout(u.relMouseHidFile, data)
+	n, err := u.writeWithTimeout(u.relMouseHidFile, data)
 	if err != nil {
 		u.logWithSuppression("relMouseWriteHidFile", 100, u.log, err, "failed to write to the relative mouse")
 		u.relMouseHidFile.Close()
 		u.relMouseHidFile = nil
 		return err
 	}
+	if n != len(data) {
+		return os.ErrDeadlineExceeded
+	}
 	u.resetLogSuppressionCounter("relMouseWriteHidFile")
 	return nil
+}
+
+func (u *UsbGadget) HasRelativeMouse() bool {
+	return u.activeDevices().RelativeMouse
 }
 
 func (u *UsbGadget) RelMouseReport(mx int8, my int8, buttons uint8) error {
 	u.hidLifecycle.RLock()
 	defer u.hidLifecycle.RUnlock()
 
-	if !u.enabledDevices.RelativeMouse {
+	if !u.activeDevices().RelativeMouse {
 		return nil
 	}
 
@@ -122,7 +129,7 @@ func (u *UsbGadget) releaseRelMouseButtons() error {
 	u.hidLifecycle.RLock()
 	defer u.hidLifecycle.RUnlock()
 
-	if !u.enabledDevices.RelativeMouse {
+	if !u.HasRelativeMouse() {
 		return nil
 	}
 
@@ -140,14 +147,14 @@ func (u *UsbGadget) releaseRelMouseButtons() error {
 }
 
 func (u *UsbGadget) ReleaseMouseButtons() error {
-	return errors.Join(u.releaseAbsMouseButtons(), u.releaseRelMouseButtons())
+	return errors.Join(u.releaseAbsMouseButtons(), u.releaseRelMouseButtons(), u.releaseTouchscreen())
 }
 
 func (u *UsbGadget) RelMouseWheelReport(wheelY int8, wheelX int8) error {
 	u.hidLifecycle.RLock()
 	defer u.hidLifecycle.RUnlock()
 
-	if !u.enabledDevices.RelativeMouse {
+	if !u.HasRelativeMouse() {
 		return nil
 	}
 

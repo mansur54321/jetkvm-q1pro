@@ -68,6 +68,8 @@ export default function SettingsMouseRoute() {
     setCursorVisibility,
     mouseMode,
     setMouseMode,
+    mouseSensitivity,
+    setMouseSensitivity,
     scrollThrottling,
     setScrollThrottling,
     invertScroll,
@@ -76,6 +78,27 @@ export default function SettingsMouseRoute() {
 
   const [selectedJigglerOption, setSelectedJigglerOption] = useState<JigglerValues | null>(null);
   const [currentJigglerConfig, setCurrentJigglerConfig] = useState<JigglerConfig | null>(null);
+  const [usbMouseCaps, setUsbMouseCaps] = useState<{ loaded: boolean; abs: boolean; rel: boolean }>({
+    loaded: false,
+    abs: false,
+    rel: false,
+  });
+
+  const mouseSensitivityOptions = [
+    { value: "0.5", label: "0.5x" },
+    { value: "0.75", label: "0.75x" },
+    { value: "1", label: "1.0x" },
+    { value: "1.25", label: "1.25x" },
+    { value: "1.5", label: "1.5x" },
+    { value: "1.75", label: "1.75x" },
+    { value: "2", label: "2.0x" },
+    { value: "2.25", label: "2.25x" },
+    { value: "2.5", label: "2.5x" },
+    { value: "3", label: "3.0x" },
+    { value: "4", label: "4.0x" },
+    { value: "5", label: "5.0x" },
+    { value: "6", label: "6.0x" },
+  ];
 
   const scrollThrottlingOptions = [
     { value: "0", label: m.mouse_scroll_off() },
@@ -115,7 +138,20 @@ export default function SettingsMouseRoute() {
 
   useEffect(() => {
     syncJigglerSettings();
-  }, [syncJigglerSettings]);
+    send("getUsbDevices", {}, (resp: JsonRpcResponse) => {
+      if ("error" in resp || !resp.result) return;
+      const d = resp.result as {
+        absolute_mouse?: boolean;
+        relative_mouse?: boolean;
+        touchscreen?: boolean;
+      };
+      setUsbMouseCaps({
+        loaded: true,
+        abs: Boolean(d.absolute_mouse || d.touchscreen),
+        rel: Boolean(d.relative_mouse),
+      });
+    });
+  }, [send, syncJigglerSettings]);
 
   const saveJigglerConfig = useCallback(
     (jigglerConfig: JigglerConfig) => {
@@ -217,6 +253,21 @@ export default function SettingsMouseRoute() {
           <Checkbox checked={invertScroll} onChange={e => setInvertScroll(e.target.checked)} />
         </SettingsItem>
 
+        <SettingsItem
+          title={m.mouse_sensitivity_title()}
+          description={m.mouse_sensitivity_description()}
+        >
+          <SelectMenuBasic
+            size="SM"
+            label=""
+            className="max-w-[292px]"
+            value={String(mouseSensitivity || 1)}
+            fullWidth
+            onChange={e => setMouseSensitivity(parseFloat(e.target.value) || 1)}
+            options={mouseSensitivityOptions}
+          />
+        </SettingsItem>
+
         <SettingsItem title={m.mouse_jiggler_title()} description={m.mouse_jiggler_description()}>
           <SelectMenuBasic
             size="SM"
@@ -247,8 +298,10 @@ export default function SettingsMouseRoute() {
           <SettingsItem title={m.mouse_modes_title()} description={m.mouse_modes_description()} />
           <div className="flex items-center gap-4">
             <button
-              className="group block grow"
+              className={cx("group block grow", { "cursor-not-allowed opacity-50": !usbMouseCaps.loaded || !usbMouseCaps.abs })}
+              disabled={!usbMouseCaps.loaded || !usbMouseCaps.abs}
               onClick={() => {
+                if (!usbMouseCaps.loaded || !usbMouseCaps.abs) return;
                 setMouseMode("absolute");
               }}
             >
@@ -279,8 +332,10 @@ export default function SettingsMouseRoute() {
               </GridCard>
             </button>
             <button
-              className="group block grow"
+              className={cx("group block grow", { "cursor-not-allowed opacity-50": !usbMouseCaps.loaded || !usbMouseCaps.rel })}
+              disabled={!usbMouseCaps.loaded || !usbMouseCaps.rel}
               onClick={() => {
+                if (!usbMouseCaps.loaded || !usbMouseCaps.rel) return;
                 setMouseMode("relative");
               }}
             >

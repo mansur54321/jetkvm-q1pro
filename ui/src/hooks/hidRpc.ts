@@ -343,9 +343,9 @@ export class PointerReportMessage extends RpcMessage {
 
   constructor(x: number, y: number, buttons: number) {
     super(HID_RPC_MESSAGE_TYPES.PointerReport);
-    this.x = x;
-    this.y = y;
-    this.buttons = buttons;
+    this.x = Math.max(0, Math.min(32767, Math.round(Number.isFinite(x) ? x : 0)));
+    this.y = Math.max(0, Math.min(32767, Math.round(Number.isFinite(y) ? y : 0)));
+    this.buttons = buttons & 0x1f;
   }
 
   marshal(): Uint8Array {
@@ -375,9 +375,9 @@ export class MouseReportMessage extends RpcMessage {
 
   constructor(dx: number, dy: number, buttons: number) {
     super(HID_RPC_MESSAGE_TYPES.MouseReport);
-    this.dx = dx;
-    this.dy = dy;
-    this.buttons = buttons;
+    this.dx = Math.max(-127, Math.min(127, Math.trunc(Number.isFinite(dx) ? dx : 0)));
+    this.dy = Math.max(-127, Math.min(127, Math.trunc(Number.isFinite(dy) ? dy : 0)));
+    this.buttons = buttons & 0x1f;
   }
 
   marshal(): Uint8Array {
@@ -406,8 +406,8 @@ export class WheelReportMessage extends RpcMessage {
 
   constructor(deltaY: number, deltaX: number) {
     super(HID_RPC_MESSAGE_TYPES.WheelReport);
-    this.deltaY = deltaY;
-    this.deltaX = deltaX;
+    this.deltaY = Math.max(-127, Math.min(127, Math.trunc(Number.isFinite(deltaY) ? deltaY : 0)));
+    this.deltaX = Math.max(-127, Math.min(127, Math.trunc(Number.isFinite(deltaX) ? deltaX : 0)));
   }
 
   marshal(): Uint8Array {

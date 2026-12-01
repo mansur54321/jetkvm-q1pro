@@ -3,12 +3,17 @@ package kvm
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/usbgadget"
 )
 
-var gadget *usbgadget.UsbGadget
+var (
+	gadget                   *usbgadget.UsbGadget
+	lastMouseModeRelative    atomic.Bool
+	touchRightClickForwarded atomic.Bool
+)
 
 func effectiveUsbDevices() *usbgadget.Devices {
 	if config == nil || config.UsbDevices == nil {
@@ -44,15 +49,15 @@ func initUsbGadget() {
 	}
 
 	gadget.SetOnKeyboardStateChange(func(state usbgadget.KeyboardState) {
-		if currentSession != nil {
-			currentSession.reportHidRPCKeyboardLedState(state)
+		if sess := getCurrentSession(); sess != nil {
+			sess.reportHidRPCKeyboardLedState(state)
 		}
 	})
 
 	gadget.SetOnKeysDownChange(func(state usbgadget.KeysDownState) {
-		if currentSession != nil {
-			currentSession.enqueueKeysDownState(state)
-			currentSession.resetKeepAliveTime()
+		if sess := getCurrentSession(); sess != nil {
+			sess.enqueueKeysDownState(state)
+			sess.resetKeepAliveTime()
 		}
 	})
 
@@ -107,21 +112,69 @@ func rpcKeypressReport(key byte, press bool) error {
 	return rpcHidReport(func() error { return gadget.KeypressReport(key, press) })
 }
 
+type mouseReportTarget interface {
+	HasTouchscreen() bool
+	HasAbsoluteMouse() bool
+	HasRelativeMouse() bool
+	TouchscreenReport(x int, y int, pressed bool) error
+	AbsMouseReport(x int, y int, buttons uint8) error
+	RelMouseReport(mx int8, my int8, buttons uint8) error
+	AbsMouseWheelReport(wheelY int8, wheelX int8) error
+	RelMouseWheelReport(wheelY int8, wheelX int8) error
+}
+
+func routeAbsMouseReport(target mouseReportTarget, x int, y int, buttons uint8) error {
+	lastMouseModeRelative.Store(false)
+	if target.HasTouchscreen() {
+		if err := target.TouchscreenReport(x, y, buttons&1 != 0); err != nil {
+			return err
+		}
+		// In Android/Touchscreen mode (absolute mouse off), forward right-click
+		// transitions via relative mouse so right-click acts as Android Back.
+		if !target.HasAbsoluteMouse() {
+			if target.HasRelativeMouse() {
+				rightDown := buttons&2 != 0
+				if rightDown != touchRightClickForwarded.Load() {
+					var btn uint8
+					if rightDown {
+						btn = 2
+					}
+					if err := target.RelMouseReport(0, 0, btn); err != nil {
+						return err
+					}
+					touchRightClickForwarded.Store(rightDown)
+				}
+			}
+			return nil
+		}
+	}
+	return target.AbsMouseReport(x, y, buttons)
+}
+
+func routeWheelReport(target mouseReportTarget, wheelY int8, wheelX int8) error {
+	// Route wheel events to the mouse device currently in use so relative-mode
+	// hosts (macOS, iPadOS, iOS) receive scroll on the active mouse and keep
+	// held buttons intact.
+	if lastMouseModeRelative.Load() && target.HasRelativeMouse() {
+		return target.RelMouseWheelReport(wheelY, wheelX)
+	}
+	if target.HasAbsoluteMouse() {
+		return target.AbsMouseWheelReport(wheelY, wheelX)
+	}
+	return target.RelMouseWheelReport(wheelY, wheelX)
+}
+
 func rpcAbsMouseReport(x int, y int, buttons uint8) error {
-	return rpcHidReport(func() error { return gadget.AbsMouseReport(x, y, buttons) })
+	return rpcHidReport(func() error { return routeAbsMouseReport(gadget, x, y, buttons) })
 }
 
 func rpcRelMouseReport(dx int8, dy int8, buttons uint8) error {
+	lastMouseModeRelative.Store(true)
 	return rpcHidReport(func() error { return gadget.RelMouseReport(dx, dy, buttons) })
 }
 
 func rpcWheelReport(wheelY int8, wheelX int8) error {
-	return rpcHidReport(func() error {
-		if gadget.HasAbsoluteMouse() {
-			return gadget.AbsMouseWheelReport(wheelY, wheelX)
-		}
-		return gadget.RelMouseWheelReport(wheelY, wheelX)
-	})
+	return rpcHidReport(func() error { return routeWheelReport(gadget, wheelY, wheelX) })
 }
 
 func rpcWakeHost() error {
@@ -220,9 +273,20 @@ func attemptUSBRecovery(state string) string {
 		usbStateLock.Lock()
 		hostAppeared := hostOK && !lastHostOK
 		lastHostOK = hostOK
-		sessionlessSoftCycles++
+		if !hostOK {
+			sessionlessSoftCycles = 0
+		} else {
+			sessionlessSoftCycles++
+		}
 		escalate := hostOK && (sessionlessSoftCycles == 6 || sessionlessSoftCycles%60 == 0)
 		usbStateLock.Unlock()
+
+		// When the USB PHY confirms no host VBUS/SDP/CDP is attached and the
+		// D+ pull-up is already asserted, avoid cycling soft_connect every 5s:
+		// repeated disconnects can disrupt phone USB-C PD/OTG negotiation.
+		if usbgadget.ShouldSkipSoftReconnectWhenHostAbsent(hostKnown, hostPresent, gadget.IsPullupEnabled()) {
+			return state
+		}
 
 		if escalate {
 			usbLogger.Warn().

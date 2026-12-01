@@ -19,6 +19,7 @@ export default function SettingsGeneralRoute() {
   const [autoUpdate, setAutoUpdate] = useState(true);
   // Auto-update also updates OS Services on the connected computer.
   const osServices = useCapability("os_services");
+  const q1Hardware = useCapability("q1_hardware");
   const currentVersions = useDeviceStore(state => {
     const { appVersion, systemVersion } = state;
     // appVersion is "" once known on a device with no separate app.
@@ -27,11 +28,12 @@ export default function SettingsGeneralRoute() {
   });
 
   useEffect(() => {
+    if (q1Hardware) return;
     send("getAutoUpdateState", {}, (resp: JsonRpcResponse) => {
       if ("error" in resp) return;
       setAutoUpdate(resp.result as boolean);
     });
-  }, [send]);
+  }, [q1Hardware, send]);
 
   const handleAutoUpdateChange = (enabled: boolean) => {
     send("setAutoUpdateState", { enabled }, (resp: JsonRpcResponse) => {
@@ -104,7 +106,7 @@ export default function SettingsGeneralRoute() {
           </div>
           <div className="mt-2 flex items-center justify-between gap-x-2">
             <SettingsItem
-              title={m.general_check_for_updates()}
+              title={q1Hardware ? m.general_title() : m.general_check_for_updates()}
               description={
                 <>
                   {(!currentVersions || currentVersions.appVersion) && (
@@ -121,32 +123,36 @@ export default function SettingsGeneralRoute() {
                 </>
               }
             />
-            <div className="flex items-center justify-start gap-x-2">
-              <Button
-                size="SM"
-                theme="light"
-                text={m.general_check_for_updates()}
-                onClick={() => navigateTo("./update")}
-              />
+            {!q1Hardware && (
+              <div className="flex items-center justify-start gap-x-2">
+                <Button
+                  size="SM"
+                  theme="light"
+                  text={m.general_check_for_updates()}
+                  onClick={() => navigateTo("./update")}
+                />
+              </div>
+            )}
+          </div>
+          {!q1Hardware && (
+            <div className="space-y-4">
+              <SettingsItem
+                title={m.general_auto_update_title()}
+                description={
+                  osServices
+                    ? m.general_auto_update_description_os_services()
+                    : m.general_auto_update_description()
+                }
+              >
+                <Checkbox
+                  checked={autoUpdate}
+                  onChange={e => {
+                    handleAutoUpdateChange(e.target.checked);
+                  }}
+                />
+              </SettingsItem>
             </div>
-          </div>
-          <div className="space-y-4">
-            <SettingsItem
-              title={m.general_auto_update_title()}
-              description={
-                osServices
-                  ? m.general_auto_update_description_os_services()
-                  : m.general_auto_update_description()
-              }
-            >
-              <Checkbox
-                checked={autoUpdate}
-                onChange={e => {
-                  handleAutoUpdateChange(e.target.checked);
-                }}
-              />
-            </SettingsItem>
-          </div>
+          )}
           <div className="mt-2 flex items-center justify-between gap-x-2">
             <SettingsItem
               title={m.general_reboot_device()}

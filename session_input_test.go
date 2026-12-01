@@ -44,9 +44,11 @@ func setupSessionInputTest(t *testing.T, log *inputLog, names map[*Session]strin
 	oldCurrent, oldRelease, oldHandler := currentSession, releaseHeldInput, rpcHandlers["relMouseReport"]
 	t.Cleanup(func() {
 		currentSession, releaseHeldInput = oldCurrent, oldRelease
+		currentSessionPtr.Store(oldCurrent)
 		rpcHandlers["relMouseReport"] = oldHandler
 	})
 	currentSession = nil
+	currentSessionPtr.Store(nil)
 	releaseHeldInput = func() { log.add("release") }
 	rpcHandlers["relMouseReport"] = RPCHandler{
 		Func: func(s *Session, dx int8, dy int8, buttons uint8) error {

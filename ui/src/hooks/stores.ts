@@ -523,6 +523,11 @@ export interface SettingsState {
   mouseMode: string;
   setMouseMode: (mode: string) => void;
 
+  mouseSensitivity: number;
+  mouseSensitivityManual: boolean;
+  setMouseSensitivity: (value: number) => void;
+  setMouseSensitivityAuto: (value: number) => void;
+
   debugMode: boolean;
   setDebugMode: (enabled: boolean) => void;
 
@@ -576,6 +581,12 @@ export const useSettingsStore = create(
 
       mouseMode: "absolute",
       setMouseMode: (mode: string) => set({ mouseMode: mode }),
+
+      mouseSensitivity: 1,
+      mouseSensitivityManual: false,
+      setMouseSensitivity: (value: number) => set({ mouseSensitivity: value, mouseSensitivityManual: true }),
+      setMouseSensitivityAuto: (value: number) =>
+        set(state => (state.mouseSensitivityManual ? state : { mouseSensitivity: value })),
 
       debugMode: import.meta.env.DEV,
       setDebugMode: (enabled: boolean) => set({ debugMode: enabled }),
@@ -928,6 +939,7 @@ export type Capability =
   | "fixed_edid"
   | "manual_hevc"
   | "wireguard"
+  | "q1_hardware"
   | "custom_edid"
   | "upload_channel"
   | "video_during_update" // video keeps streaming while an update installs

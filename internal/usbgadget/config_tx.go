@@ -152,6 +152,13 @@ func (tx *UsbGadgetTransaction) Commit() error {
 func (u *UsbGadget) getOrderedConfigItems() orderedGadgetConfigItems {
 	items := make([]gadgetConfigItemWithKey, 0)
 	for key, item := range u.configMap {
+		// absolute_mouse and touchscreen share hid.usb1 (Linux f_hid HIDG_MINORS=4).
+		if key == "touchscreen" && !u.enabledDevices.Touchscreen {
+			continue
+		}
+		if key == "absolute_mouse" && u.enabledDevices.Touchscreen {
+			continue
+		}
 		items = append(items, gadgetConfigItemWithKey{key, item})
 	}
 

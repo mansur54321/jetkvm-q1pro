@@ -468,7 +468,7 @@ func rpcGetDeviceCapabilities() ([]string, error) {
 		capabilities = append(capabilities, "os_services")
 	}
 	if isQ1Pro() {
-		capabilities = append(capabilities, "displayport_audio", "wifi", "bluetooth_wifi", "fixed_edid", "manual_hevc", "wireguard")
+		capabilities = append(capabilities, "displayport_audio", "wifi", "bluetooth_wifi", "fixed_edid", "manual_hevc", "wireguard", "q1_hardware")
 		if storageDownloadOnly() {
 			capabilities = append(capabilities, "storage_download_only")
 		}
@@ -1106,6 +1106,10 @@ func rpcSetUsbDevices(usbDevices usbgadget.Devices) error {
 	if isQ1Pro() && usbDevices.Audio {
 		return fmt.Errorf("Q1 Pro captures DisplayPort audio directly")
 	}
+	if usbDevices.Touchscreen {
+		// Linux f_hid exposes 4 HID minors; touchscreen reuses the hid.usb1 slot.
+		usbDevices.AbsoluteMouse = false
+	}
 	osServicesNoteKVMRestart()
 	config.UsbDevices = &usbDevices
 	if !config.hasAudioInput() {
@@ -1114,6 +1118,7 @@ func rpcSetUsbDevices(usbDevices usbgadget.Devices) error {
 	if !effectiveAudioEnabled() {
 		stopAudio()
 	}
+	touchRightClickForwarded.Store(false)
 	gadget.SetGadgetDevices(effectiveUsbDevices())
 	return updateUsbRelatedConfig()
 }
@@ -1123,8 +1128,16 @@ func rpcSetUsbDeviceState(device string, enabled bool) error {
 	switch device {
 	case "absoluteMouse":
 		config.UsbDevices.AbsoluteMouse = enabled
+		if enabled {
+			config.UsbDevices.Touchscreen = false
+		}
 	case "relativeMouse":
 		config.UsbDevices.RelativeMouse = enabled
+	case "touchscreen":
+		config.UsbDevices.Touchscreen = enabled
+		if enabled {
+			config.UsbDevices.AbsoluteMouse = false
+		}
 	case "keyboard":
 		config.UsbDevices.Keyboard = enabled
 	case "massStorage":
@@ -1145,6 +1158,7 @@ func rpcSetUsbDeviceState(device string, enabled bool) error {
 	if !effectiveAudioEnabled() {
 		stopAudio()
 	}
+	touchRightClickForwarded.Store(false)
 	gadget.SetGadgetDevices(effectiveUsbDevices())
 	return updateUsbRelatedConfig()
 }
@@ -1440,15 +1454,15 @@ func (r *keyboardMacroRun) execute(session *Session, macro []hidrpc.KeyboardMacr
 		IsPaste: true,
 	}
 
-	if currentSession != nil {
-		currentSession.reportHidRPCKeyboardMacroState(s)
+	if cur := getCurrentSession(); cur != nil {
+		cur.reportHidRPCKeyboardMacroState(s)
 	}
 
 	err := rpcDoExecuteKeyboardMacro(r.ctx, session, macro)
 
 	s.State = false
-	if currentSession != nil {
-		currentSession.reportHidRPCKeyboardMacroState(s)
+	if cur := getCurrentSession(); cur != nil {
+		cur.reportHidRPCKeyboardMacroState(s)
 	}
 
 	return err
@@ -1655,6 +1669,8 @@ var rpcHandlers = map[string]RPCHandler{
 	"importQ1WireGuard":          {Func: rpcImportQ1WireGuard, Params: []string{"profile"}},
 	"getQ1WireGuard":             {Func: rpcGetQ1WireGuard},
 	"setQ1WireGuard":             {Func: rpcSetQ1WireGuard, Params: []string{"settings"}},
+	"getQ1HardwareStatus":        {Func: rpcGetQ1HardwareStatus},
+	"resetQ1DisplayPortBridge":   {Func: rpcResetQ1DisplayPortBridge},
 	"beginQ1TailscaleLogin":      {Func: rpcBeginQ1TailscaleLogin},
 	"setQ1TailscaleEnabled":      {Func: rpcSetQ1TailscaleEnabled, Params: []string{"enabled"}},
 	"getTailscaleStatus":         {Func: rpcGetTailscaleStatus},

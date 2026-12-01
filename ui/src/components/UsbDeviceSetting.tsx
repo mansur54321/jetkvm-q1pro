@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
-import { useCapability, useUiStore } from "@hooks/stores";
+import { useCapability, useSettingsStore, useUiStore } from "@hooks/stores";
 import { m } from "@localizations/messages.js";
 import { SettingsItem } from "@components/SettingsItem";
 import Checkbox from "@components/Checkbox";
@@ -24,6 +24,7 @@ export interface UsbDeviceConfig {
   keyboard: boolean;
   absolute_mouse: boolean;
   relative_mouse: boolean;
+  touchscreen: boolean;
   mass_storage: boolean;
   serial_console: boolean;
   audio: boolean;
@@ -33,6 +34,7 @@ const defaultUsbDeviceConfig: UsbDeviceConfig = {
   keyboard: true,
   absolute_mouse: true,
   relative_mouse: true,
+  touchscreen: false,
   mass_storage: true,
   serial_console: false,
   audio: true,
@@ -48,12 +50,52 @@ function getUsbPresets(displayPortAudio: boolean) {
       config: { ...defaultUsbDeviceConfig, audio: !displayPortAudio },
     },
     {
+      label: m.usb_device_android_touch(),
+      value: "android_touch",
+      config: {
+        keyboard: true,
+        absolute_mouse: false,
+        relative_mouse: true,
+        touchscreen: true,
+        mass_storage: false,
+        serial_console: false,
+        audio: false,
+      },
+    },
+    {
+      label: m.usb_device_ios_mouse(),
+      value: "ios_mouse",
+      config: {
+        keyboard: true,
+        absolute_mouse: false,
+        relative_mouse: true,
+        touchscreen: false,
+        mass_storage: false,
+        serial_console: false,
+        audio: false,
+      },
+    },
+    {
+      label: m.usb_device_keyboard_mouse_only(),
+      value: "keyboard_mouse_only",
+      config: {
+        keyboard: true,
+        absolute_mouse: true,
+        relative_mouse: true,
+        touchscreen: false,
+        mass_storage: false,
+        serial_console: false,
+        audio: false,
+      },
+    },
+    {
       label: m.usb_device_keyboard_only(),
       value: "keyboard_only",
       config: {
         keyboard: true,
         absolute_mouse: false,
         relative_mouse: false,
+        touchscreen: false,
         mass_storage: false,
         serial_console: false,
         audio: false,
@@ -73,6 +115,7 @@ export function UsbDeviceSetting() {
   const { send } = useJsonRpc();
   const [loading, setLoading] = useState(false);
   const { setUsbSerialConsoleEnabled } = useUiStore();
+  const { setMouseMode, setMouseSensitivityAuto } = useSettingsStore();
 
   const [usbDeviceConfig, setUsbDeviceConfig] = useState<UsbDeviceConfig>(defaultUsbDeviceConfig);
   const [selectedPreset, setSelectedPreset] = useState<string>("default");
@@ -124,18 +167,30 @@ export function UsbDeviceSetting() {
         // We need some time to ensure the USB devices are updated
         await sleep(2000);
         setLoading(false);
+        // Keep browser mouse mode aligned with the active USB gadget profile:
+        // iOS/iPadOS preset exposes only relative mouse, while Desktop/Android
+        // profiles expose absolute mouse or touchscreen.
+        if (devices.relative_mouse && !devices.absolute_mouse && !devices.touchscreen) {
+          setMouseMode("relative");
+          setMouseSensitivityAuto(2.25);
+        } else if (devices.absolute_mouse || devices.touchscreen) {
+          setMouseMode("absolute");
+        }
         syncUsbDeviceConfig();
         notifications.success(m.usb_device_updated());
       });
     },
-    [send, syncUsbDeviceConfig],
+    [send, setMouseMode, setMouseSensitivityAuto, syncUsbDeviceConfig],
   );
 
   const onUsbConfigItemChange = useCallback(
     (key: keyof UsbDeviceConfig) => (e: React.ChangeEvent<HTMLInputElement>) => {
+      const checked = e.target.checked;
       setUsbDeviceConfig(prev => ({
         ...prev,
-        [key]: e.target.checked,
+        [key]: checked,
+        ...(key === "touchscreen" && checked ? { absolute_mouse: false } : {}),
+        ...(key === "absolute_mouse" && checked ? { touchscreen: false } : {}),
       }));
     },
     [],
@@ -219,6 +274,17 @@ export function UsbDeviceSetting() {
                 <Checkbox
                   checked={usbDeviceConfig.relative_mouse}
                   onChange={onUsbConfigItemChange("relative_mouse")}
+                />
+              </SettingsItem>
+            </div>
+            <div className="space-y-4">
+              <SettingsItem
+                title={m.usb_device_enable_touchscreen_title()}
+                description={m.usb_device_enable_touchscreen_description()}
+              >
+                <Checkbox
+                  checked={usbDeviceConfig.touchscreen}
+                  onChange={onUsbConfigItemChange("touchscreen")}
                 />
               </SettingsItem>
             </div>

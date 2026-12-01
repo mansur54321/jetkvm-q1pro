@@ -105,3 +105,22 @@ func TestReleaseMouseButtonsReleasesHeldButtonsAtLastPosition(t *testing.T) {
 	expectNoReport(t, absR)
 	expectNoReport(t, relR)
 }
+
+func TestAbsMouseClampsOutOfRangeCoordinates(t *testing.T) {
+	u, absR, _ := mouseReleaseGadget(t)
+	if err := u.AbsMouseReport(-50, 40000, 1); err != nil {
+		t.Fatal(err)
+	}
+	expectReport(t, absR, []byte{1, 1, 0, 0, 0xff, 0x7f})
+	if err := u.AbsMouseWheelReport(1, -1); err != nil {
+		t.Fatal(err)
+	}
+	expectReport(t, absR, []byte{2, 1, 0xff, 0, 0, 0})
+	if absoluteMouseConfig.attrs["protocol"] != "0" {
+		t.Fatalf("non-boot absolute mouse protocol = %q, want \"0\"", absoluteMouseConfig.attrs["protocol"])
+	}
+	if defaultGadgetConfig["base"].configAttrs["bmAttributes"] != "0xe0" ||
+		defaultGadgetConfig["base"].configAttrs["MaxPower"] != "100" {
+		t.Fatalf("unexpected USB power attrs: %v", defaultGadgetConfig["base"].configAttrs)
+	}
+}

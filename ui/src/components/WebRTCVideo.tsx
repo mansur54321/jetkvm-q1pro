@@ -6,7 +6,7 @@ import { isWindows } from "@/utils";
 import useGuestClipboard from "@hooks/useGuestClipboard";
 import useGuestFileDrop from "@hooks/useGuestFileDrop";
 import useKeyboard from "@hooks/useKeyboard";
-import useMouse from "@hooks/useMouse";
+import useMouse, { type VideoContentRect } from "@hooks/useMouse";
 import { useDevicePixelRatio } from "@hooks/useDevicePixelRatio";
 import {
   RpcVideoState,
@@ -79,12 +79,18 @@ export default function WebRTCVideo({
   const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [isPointerLockActive, setIsPointerLockActive] = useState(false);
+  const [pointerLockUnsupported, setPointerLockUnsupported] = useState(false);
   const [isKeyboardLockActive, setIsKeyboardLockActive] = useState(false);
 
   const { send: sendRpc } = useJsonRpc();
 
+  // Check actual browser API support instead of artificially blocking LAN HTTP;
+  // Chromium and Firefox support Pointer Lock on LAN HTTP origins, and browsers
+  // that reject it (e.g. iOS Safari) fall back cleanly via pointerLockUnsupported.
   const isPointerLockPossible =
-    window.location.protocol === "https:" || window.location.hostname === "localhost";
+    !pointerLockUnsupported &&
+    typeof Element !== "undefined" &&
+    typeof Element.prototype.requestPointerLock === "function";
 
   // Store hooks
   const settings = useSettingsStore();
@@ -93,6 +99,9 @@ export default function WebRTCVideo({
     getRelMouseMoveHandler,
     getAbsMouseMoveHandler,
     getMouseWheelHandler,
+    sendRelMouseMovement,
+    sendWheelPixels,
+    resetRelMouseTracking,
     resetMousePosition,
   } = useMouse();
   const {
@@ -265,19 +274,34 @@ export default function WebRTCVideo({
     return false; // if query fails, assume NOT granted
   }, []);
 
-  const requestPointerLock = useCallback(async () => {
-    if (!isPointerLockPossible || videoElm.current === null || document.pointerLockElement) return;
+  const requestPointerLock = useCallback(() => {
+    if (
+      !isPointerLockPossible ||
+      videoElm.current === null ||
+      document.pointerLockElement ||
+      settings.mouseMode !== "relative"
+    ) {
+      return;
+    }
 
-    const isPointerLockGranted = await checkNavigatorPermissions("pointer-lock");
-
-    if (isPointerLockGranted && settings.mouseMode === "relative") {
-      try {
-        await videoElm.current.requestPointerLock();
-      } catch {
-        // ignore errors
+    // Call requestPointerLock synchronously inside the user gesture without
+    // gating on navigator.permissions.query("pointer-lock"), which throws in
+    // Safari and Firefox and breaks user-activation checks on macOS Safari.
+    try {
+      const maybePromise = videoElm.current.requestPointerLock() as unknown as Promise<void> | undefined;
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(err => {
+          if (err && (err.name === "NotSupportedError" || err.name === "SecurityError")) {
+            setPointerLockUnsupported(true);
+          }
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === "NotSupportedError" || err.name === "SecurityError")) {
+        setPointerLockUnsupported(true);
       }
     }
-  }, [checkNavigatorPermissions, isPointerLockPossible, settings.mouseMode]);
+  }, [isPointerLockPossible, settings.mouseMode]);
 
   const requestKeyboardLock = useCallback(async () => {
     if (videoElm.current === null) return;
@@ -323,18 +347,26 @@ export default function WebRTCVideo({
       } else {
         notifications.success(m.video_pointer_lock_disabled());
         setIsPointerLockActive(false);
+        resetMousePosition();
       }
+    };
+
+    const handlePointerLockError = () => {
+      setIsPointerLockActive(false);
+      setPointerLockUnsupported(true);
+      resetMousePosition();
     };
 
     const abortController = new AbortController();
     const signal = abortController.signal;
 
     document.addEventListener("pointerlockchange", handlePointerLockChange, { signal });
+    document.addEventListener("pointerlockerror", handlePointerLockError, { signal });
 
     return () => {
       abortController.abort();
     };
-  }, [isPointerLockPossible]);
+  }, [isPointerLockPossible, resetMousePosition]);
 
   const requestFullscreen = useCallback(async () => {
     if (!isFullscreenEnabled || !fullscreenContainerRef.current) return;
@@ -344,7 +376,7 @@ export default function WebRTCVideo({
     // see multiple messages about how to exit fullscreen. For this reason, we recommend that
     // developers call lock() before they enter fullscreen:
     await requestKeyboardLock();
-    await requestPointerLock();
+    requestPointerLock();
 
     await fullscreenContainerRef.current.requestFullscreen({
       navigationUI: "show",
@@ -364,6 +396,16 @@ export default function WebRTCVideo({
     document.addEventListener("fullscreenchange", handleFullscreenChange);
   }, [releaseKeyboardLock]);
 
+  // Keep full active video frame (1:1 object-contain) without content-based
+  // black-bar guessing so dark wallpapers or players never shift absolute clicks.
+  const contentRect = useMemo<VideoContentRect>(() => ({ left: 0, right: 1, top: 0, bottom: 1 }), []);
+  const activeTouchesRef = useRef(
+    new Map<number, { x: number; y: number; startX: number; startY: number }>(),
+  );
+  const touchGestureRef = useRef({ startTs: 0, maxFingers: 0, moved: false });
+  const activeAbsTouchIdRef = useRef<number | null>(null);
+  const pointerLockAcquirePointerIdRef = useRef<number | null>(null);
+
   const absMouseMoveHandler = useMemo(
     () =>
       getAbsMouseMoveHandler({
@@ -371,8 +413,9 @@ export default function WebRTCVideo({
         videoClientHeight,
         videoWidth,
         videoHeight,
+        contentRect,
       }),
-    [getAbsMouseMoveHandler, videoClientWidth, videoClientHeight, videoWidth, videoHeight],
+    [getAbsMouseMoveHandler, videoClientWidth, videoClientHeight, videoWidth, videoHeight, contentRect],
   );
 
   const relMouseMoveHandler = useMemo(() => getRelMouseMoveHandler(), [getRelMouseMoveHandler]);
@@ -719,6 +762,30 @@ export default function WebRTCVideo({
     ],
   );
 
+  // Keep browser mouse mode compatible with the active USB gadget profile on connect:
+  // switch only when the currently selected mode has no backing HID device, and apply
+  // the iPadOS relative auto-sensitivity (2.25x) only until the user sets one manually.
+  const { setMouseMode, setMouseSensitivityAuto } = useSettingsStore();
+  useEffect(() => {
+    if (peerConnectionState !== "connected") return;
+    sendRpc("getUsbDevices", {}, (resp: JsonRpcResponse) => {
+      if ("error" in resp || !resp.result) return;
+      const devices = resp.result as {
+        absolute_mouse?: boolean;
+        relative_mouse?: boolean;
+        touchscreen?: boolean;
+      };
+      const hasAbs = Boolean(devices.absolute_mouse || devices.touchscreen);
+      const hasRel = Boolean(devices.relative_mouse);
+      if (hasRel && !hasAbs) {
+        setMouseMode("relative");
+        setMouseSensitivityAuto(2.25);
+      } else if (hasAbs && !hasRel) {
+        setMouseMode("absolute");
+      }
+    });
+  }, [peerConnectionState, sendRpc, setMouseMode, setMouseSensitivityAuto]);
+
   // Setup Mouse Events
   useEffect(
     function setMouseModeEventListeners() {
@@ -726,20 +793,196 @@ export default function WebRTCVideo({
       if (!videoElmRefValue) return;
 
       const isRelativeMouseMode = settings.mouseMode === "relative";
+      if (!isRelativeMouseMode && document.pointerLockElement === videoElmRefValue) {
+        try {
+          document.exitPointerLock?.();
+        } catch {
+          // ignore
+        }
+        resetMousePosition();
+      }
       const mouseHandler = isRelativeMouseMode ? relMouseMoveHandler : absMouseMoveHandler;
 
       const abortController = new AbortController();
       const signal = abortController.signal;
 
-      videoElmRefValue.addEventListener("mousemove", mouseHandler, { signal });
-      videoElmRefValue.addEventListener("pointerdown", mouseHandler, { signal });
-      videoElmRefValue.addEventListener("pointerup", mouseHandler, { signal });
+      // Setup Mouse & Touch Pointer Events using refs so effect updates never orphan touches.
+      // Track a click that is only acquiring Pointer Lock in a ref cleared on window
+      // pointerup/pointercancel so dragging off the video and back never leaks a press.
+      const cancelTouchGestures = () => {
+        activeTouchesRef.current.clear();
+        touchGestureRef.current = { startTs: 0, maxFingers: 0, moved: true };
+        activeAbsTouchIdRef.current = null;
+        resetMousePosition();
+      };
+
+      const cancelAllGestures = () => {
+        pointerLockAcquirePointerIdRef.current = null;
+        cancelTouchGestures();
+      };
+
+      const clearPointerLockAcquireOnWindowEnd = (e: PointerEvent) => {
+        if (pointerLockAcquirePointerIdRef.current === e.pointerId) {
+          pointerLockAcquirePointerIdRef.current = null;
+        }
+      };
+
+      const handlePointerDown = (e: PointerEvent) => {
+        retryBlockedAudio();
+        if (e.pointerType === "touch") {
+          e.preventDefault();
+        }
+        if (
+          isRelativeMouseMode &&
+          e.pointerType === "mouse" &&
+          e.button === 0 &&
+          isPointerLockPossible &&
+          !isPointerLockActive &&
+          !document.pointerLockElement
+        ) {
+          pointerLockAcquirePointerIdRef.current = e.pointerId;
+          return;
+        }
+        try {
+          videoElmRefValue.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore if pointer capture isn't supported for this event
+        }
+
+        if (isRelativeMouseMode && e.pointerType === "touch") {
+          if (activeTouchesRef.current.size === 0) {
+            touchGestureRef.current = { startTs: performance.now(), maxFingers: 0, moved: false };
+          }
+          activeTouchesRef.current.set(e.pointerId, {
+            x: e.clientX,
+            y: e.clientY,
+            startX: e.clientX,
+            startY: e.clientY,
+          });
+          touchGestureRef.current.maxFingers = Math.max(
+            touchGestureRef.current.maxFingers,
+            activeTouchesRef.current.size,
+          );
+          return;
+        }
+
+        if (!isRelativeMouseMode && e.pointerType === "touch") {
+          if (activeAbsTouchIdRef.current !== null && activeAbsTouchIdRef.current !== e.pointerId) {
+            return;
+          }
+          activeAbsTouchIdRef.current = e.pointerId;
+        }
+
+        mouseHandler(e);
+      };
+
+      const handlePointerMove = (e: PointerEvent) => {
+        // Do not forward intermediate pointermove (with buttons=1) for a click
+        // whose pointerdown/pointerup are suppressed while acquiring Pointer Lock.
+        if (pointerLockAcquirePointerIdRef.current === e.pointerId) {
+          return;
+        }
+        if (isRelativeMouseMode && e.pointerType === "touch") {
+          e.preventDefault();
+          const prev = activeTouchesRef.current.get(e.pointerId);
+          if (!prev) return;
+          const dx = e.clientX - prev.x;
+          const dy = e.clientY - prev.y;
+          prev.x = e.clientX;
+          prev.y = e.clientY;
+          if (!touchGestureRef.current.moved) {
+            if (Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY) <= 6) {
+              // Suppress jitter inside tap slop so short taps land cleanly.
+              return;
+            }
+            touchGestureRef.current.moved = true;
+          }
+          if (activeTouchesRef.current.size === 1) {
+            sendRelMouseMovement(dx, dy, 0);
+          } else if (activeTouchesRef.current.size >= 2) {
+            // Divide by active finger count so each finger's pointermove contributes
+            // proportionally instead of doubling two-finger scroll speed.
+            sendWheelPixels(-dy / activeTouchesRef.current.size, -dx / activeTouchesRef.current.size);
+          }
+          return;
+        }
+
+        if (!isRelativeMouseMode && e.pointerType === "touch") {
+          if (activeAbsTouchIdRef.current !== e.pointerId) {
+            return;
+          }
+        }
+
+        mouseHandler(e);
+      };
+
+      const handlePointerUpOrCancel = (e: PointerEvent) => {
+        if (pointerLockAcquirePointerIdRef.current === e.pointerId) {
+          if (e.type !== "lostpointercapture") {
+            pointerLockAcquirePointerIdRef.current = null;
+          }
+          return;
+        }
+        try {
+          if (videoElmRefValue.hasPointerCapture?.(e.pointerId)) {
+            videoElmRefValue.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+
+        if (isRelativeMouseMode && e.pointerType === "touch") {
+          e.preventDefault();
+          // Normal pointerup implicitly triggers lostpointercapture; ignore it
+          // for contacts that already ended cleanly so two-finger taps complete.
+          if (e.type === "lostpointercapture" && !activeTouchesRef.current.has(e.pointerId)) {
+            return;
+          }
+          activeTouchesRef.current.delete(e.pointerId);
+          if (e.type === "pointercancel" || e.type === "lostpointercapture") {
+            cancelTouchGestures();
+            return;
+          }
+          if (activeTouchesRef.current.size === 0) {
+            const elapsed = performance.now() - touchGestureRef.current.startTs;
+            if (!touchGestureRef.current.moved && elapsed < 280) {
+              const btn = touchGestureRef.current.maxFingers >= 2 ? 2 : 1;
+              sendRelMouseMovement(0, 0, btn, true);
+              sendRelMouseMovement(0, 0, 0, true);
+            }
+          }
+          return;
+        }
+
+        if (!isRelativeMouseMode && e.pointerType === "touch") {
+          if (activeAbsTouchIdRef.current !== e.pointerId) {
+            return;
+          }
+          activeAbsTouchIdRef.current = null;
+        }
+
+        mouseHandler(e);
+      };
+
+      videoElmRefValue.addEventListener("pointermove", handlePointerMove, { signal });
+      videoElmRefValue.addEventListener("pointerdown", handlePointerDown, { signal });
+      videoElmRefValue.addEventListener("pointerup", handlePointerUpOrCancel, { signal });
+      videoElmRefValue.addEventListener("pointercancel", handlePointerUpOrCancel, { signal });
+      videoElmRefValue.addEventListener("lostpointercapture", handlePointerUpOrCancel, { signal });
+      window.addEventListener("pointerup", clearPointerLockAcquireOnWindowEnd, { signal });
+      window.addEventListener("pointercancel", clearPointerLockAcquireOnWindowEnd, { signal });
+      if (isRelativeMouseMode) {
+        videoElmRefValue.addEventListener("pointerenter", resetRelMouseTracking, { signal });
+        videoElmRefValue.addEventListener("pointerleave", resetRelMouseTracking, { signal });
+      }
       videoElmRefValue.addEventListener("wheel", mouseWheelHandler, {
         signal,
-        passive: true,
+        passive: false,
       });
 
       if (isRelativeMouseMode) {
+        window.addEventListener("blur", cancelAllGestures, { signal });
+        document.addEventListener("visibilitychange", cancelAllGestures, { signal });
         containerRef.current?.addEventListener(
           "click",
           (e: MouseEvent) => {
@@ -767,9 +1010,9 @@ export default function WebRTCVideo({
           { signal },
         );
       } else {
-        // Reset the mouse position when the window is blurred or the document is hidden
-        window.addEventListener("blur", resetMousePosition, { signal });
-        document.addEventListener("visibilitychange", resetMousePosition, { signal });
+        // Reset the mouse position and clear active touches when the window loses focus
+        window.addEventListener("blur", cancelAllGestures, { signal });
+        document.addEventListener("visibilitychange", cancelAllGestures, { signal });
       }
 
       const preventContextMenu = (e: MouseEvent) => e.preventDefault();
@@ -797,6 +1040,10 @@ export default function WebRTCVideo({
       relMouseMoveHandler,
       mouseWheelHandler,
       resetMousePosition,
+      resetRelMouseTracking,
+      retryBlockedAudio,
+      sendRelMouseMovement,
+      sendWheelPixels,
       settings.mouseMode,
     ],
   );
@@ -894,7 +1141,7 @@ export default function WebRTCVideo({
                         disablePictureInPicture
                         controlsList="nofullscreen"
                         style={videoStyle}
-                        className={cx("h-full w-full object-contain transition-all duration-1000", {
+                        className={cx("h-full w-full touch-none select-none object-contain transition-all duration-1000", {
                           "cursor-none": settings.isCursorHidden,
                           "pointer-events-none": isOcrMode,
                           "opacity-0!":
@@ -902,7 +1149,6 @@ export default function WebRTCVideo({
                             hdmiError ||
                             hasConnectionIssues ||
                             peerConnectionState !== "connected",
-                          "opacity-60!": showPointerLockBar,
                           "animate-slideUpFade": isPlaying,
                         })}
                       />

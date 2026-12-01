@@ -25,6 +25,7 @@ interface sendMessageParams {
   ignoreHandshakeState?: boolean;
   useUnreliableChannel?: boolean;
   requireOrdered?: boolean;
+  dropOnBackpressure?: boolean;
 }
 
 const HANDSHAKE_TIMEOUT = 30 * 1000; // 30 seconds
@@ -197,7 +198,12 @@ export function useHidRpc(onHidRpcMessage?: (payload: RpcMessage) => void) {
   const sendMessage = useCallback(
     (
       message: RpcMessage,
-      { ignoreHandshakeState, useUnreliableChannel, requireOrdered = true }: sendMessageParams = {},
+      {
+        ignoreHandshakeState,
+        useUnreliableChannel,
+        requireOrdered = true,
+        dropOnBackpressure = false,
+      }: sendMessageParams = {},
     ): boolean => {
       if (hidRpcDisabled) return false;
       if (rpcHidChannel?.readyState !== "open") return false;
@@ -211,18 +217,27 @@ export function useHidRpc(onHidRpcMessage?: (payload: RpcMessage) => void) {
       }
       if (!data) return false;
 
-      if (useUnreliableChannel) {
-        if (requireOrdered && rpcHidUnreliableReady) {
-          rpcHidUnreliableChannel?.send(data as unknown as ArrayBuffer);
-          return true;
-        } else if (!requireOrdered && rpcHidUnreliableNonOrderedReady) {
-          rpcHidUnreliableNonOrderedChannel?.send(data as unknown as ArrayBuffer);
-          return true;
-        }
+      const targetChannel =
+        useUnreliableChannel && requireOrdered && rpcHidUnreliableReady
+          ? rpcHidUnreliableChannel
+          : useUnreliableChannel && !requireOrdered && rpcHidUnreliableNonOrderedReady
+            ? rpcHidUnreliableNonOrderedChannel
+            : rpcHidChannel;
+      if (!targetChannel || targetChannel.readyState !== "open") return false;
+
+      // Drop replaceable same-button hover if SCTP send buffer is already backed up,
+      // while never dropping button transitions.
+      if (dropOnBackpressure && targetChannel.bufferedAmount > 64 * 1024) {
+        return false;
       }
 
-      rpcHidChannel.send(data as unknown as ArrayBuffer);
-      return true;
+      try {
+        targetChannel.send(data as unknown as ArrayBuffer);
+        return true;
+      } catch (e) {
+        logger.warn("Failed to send HID RPC message", e);
+        return false;
+      }
     },
     [
       rpcHidChannel,
@@ -249,33 +264,25 @@ export function useHidRpc(onHidRpcMessage?: (payload: RpcMessage) => void) {
     [sendMessage],
   );
 
-  // Button authority belongs to one channel/handshake. The first report must
-  // establish it reliably, including when a held button survives reconnect.
-  const lastAbsButtons = useMemo(
-    () => ({ current: null as number | null }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- Reset button authority for each channel and handshake.
-    [rpcHidChannel, rpcHidReady],
-  );
-
+  // Send all state-bearing mouse reports on the single reliable ordered stream
+  // (hidrpc) so an earlier hover packet can never overtake a button press/release
+  // across SCTP streams and flip held buttons back to 0.
   const reportAbsMouseEvent = useCallback(
-    (x: number, y: number, buttons: number) => {
-      const buttonsChanged = buttons !== lastAbsButtons.current;
-      const sent = sendMessage(new PointerReportMessage(x, y, buttons), {
-        // Use the reliable channel for button state changes to guarantee delivery.
-        // Movement-only events use the unreliable channel for lower latency;
-        // lost movement packets self-correct via subsequent mousemove events,
-        // but button-only changes (pointerdown/pointerup without movement) have
-        // no such redundancy and must not be dropped.
-        useUnreliableChannel: !buttonsChanged,
+    (x: number, y: number, buttons: number, isButtonTransition = false): boolean => {
+      return sendMessage(new PointerReportMessage(x, y, buttons), {
+        useUnreliableChannel: false,
+        dropOnBackpressure: !isButtonTransition && buttons === 0,
       });
-      if (sent) lastAbsButtons.current = buttons;
     },
-    [sendMessage, lastAbsButtons],
+    [sendMessage],
   );
 
   const reportRelMouseEvent = useCallback(
-    (dx: number, dy: number, buttons: number) => {
-      sendMessage(new MouseReportMessage(dx, dy, buttons));
+    (dx: number, dy: number, buttons: number, isButtonTransition = false): boolean => {
+      return sendMessage(new MouseReportMessage(dx, dy, buttons), {
+        useUnreliableChannel: false,
+        dropOnBackpressure: !isButtonTransition && buttons === 0,
+      });
     },
     [sendMessage],
   );

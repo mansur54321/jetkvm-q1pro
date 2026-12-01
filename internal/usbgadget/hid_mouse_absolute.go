@@ -12,7 +12,7 @@ var absoluteMouseConfig = gadgetConfigItem{
 	path:       []string{"functions", "hid.usb1"},
 	configPath: []string{"hid.usb1"},
 	attrs: gadgetAttributes{
-		"protocol":        "2",
+		"protocol":        "0",
 		"subclass":        "0",
 		"report_length":   "6",
 		"no_out_endpoint": "1",
@@ -54,23 +54,30 @@ var absoluteMouseCombinedReportDesc = []byte{
 	0x81, 0x02, //         Input (Data, Var, Abs)
 	0xC0, //     End Collection
 
-	// Report ID 2: Relative Wheel Movement
+	// Report ID 2: Relative Wheel Movement (inside Pointer/Physical for macOS IOHIDFamily)
 	0x85, 0x02, //     Report ID (2)
-	0x09, 0x38, //     Usage (Wheel)
-	0x15, 0x81, //     Logical Minimum (-127)
-	0x25, 0x7F, //     Logical Maximum (127)
-	0x35, 0x00, //     Physical Minimum (0) = Reset Physical Minimum
-	0x45, 0x00, //     Physical Maximum (0) = Reset Physical Maximum
-	0x75, 0x08, //     Report Size (8)
-	0x95, 0x01, //     Report Count (1)
-	0x81, 0x06, //     Input (Data, Var, Rel)
-	0x05, 0x0C, //     Usage Page (Consumer)
-	0x0A, 0x38, 0x02, // Usage (AC Pan)
-	0x15, 0x81, //     Logical Minimum (-127)
-	0x25, 0x7F, //     Logical Maximum (127)
-	0x75, 0x08, //     Report Size (8)
-	0x95, 0x01, //     Report Count (1)
-	0x81, 0x06, //     Input (Data, Var, Rel)
+	0x05, 0x01, //     Usage Page (Generic Desktop Ctrls)
+	0x09, 0x01, //     Usage (Pointer)
+	0xA1, 0x00, //     Collection (Physical)
+	0x09, 0x38, //         Usage (Wheel)
+	0x15, 0x81, //         Logical Minimum (-127)
+	0x25, 0x7F, //         Logical Maximum (127)
+	0x35, 0x00, //         Physical Minimum (0) = Reset Physical Minimum
+	0x45, 0x00, //         Physical Maximum (0) = Reset Physical Maximum
+	0x75, 0x08, //         Report Size (8)
+	0x95, 0x01, //         Report Count (1)
+	0x81, 0x06, //         Input (Data, Var, Rel)
+	0x05, 0x0C, //         Usage Page (Consumer)
+	0x0A, 0x38, 0x02, //     Usage (AC Pan)
+	0x15, 0x81, //         Logical Minimum (-127)
+	0x25, 0x7F, //         Logical Maximum (127)
+	0x75, 0x08, //         Report Size (8)
+	0x95, 0x01, //         Report Count (1)
+	0x81, 0x06, //         Input (Data, Var, Rel)
+	0x75, 0x08, //         Report Size (8) — pad Report ID 2 to match 6-byte wMaxPacketSize
+	0x95, 0x03, //         Report Count (3)
+	0x81, 0x03, //         Input (Cnst, Var, Abs)
+	0xC0, //     End Collection
 
 	0xC0, // End Collection
 }
@@ -87,26 +94,30 @@ func (u *UsbGadget) absMouseWriteHidFile(data []byte) error {
 		}
 	}
 
-	_, err := u.writeWithTimeout(u.absMouseHidFile, data)
+	n, err := u.writeWithTimeout(u.absMouseHidFile, data)
 	if err != nil {
 		u.logWithSuppression("absMouseWriteHidFile", 100, u.log, err, "failed to write to the absolute mouse")
 		u.absMouseHidFile.Close()
 		u.absMouseHidFile = nil
 		return err
 	}
+	if n != len(data) {
+		return os.ErrDeadlineExceeded
+	}
 	u.resetLogSuppressionCounter("absMouseWriteHidFile")
 	return nil
 }
 
 func (u *UsbGadget) HasAbsoluteMouse() bool {
-	return u.enabledDevices.AbsoluteMouse
+	d := u.activeDevices()
+	return d.AbsoluteMouse && !d.Touchscreen
 }
 
 func (u *UsbGadget) AbsMouseReport(x int, y int, buttons uint8) error {
 	u.hidLifecycle.RLock()
 	defer u.hidLifecycle.RUnlock()
 
-	if !u.enabledDevices.AbsoluteMouse {
+	if !u.HasAbsoluteMouse() {
 		return nil
 	}
 
@@ -122,6 +133,17 @@ func (u *UsbGadget) AbsMouseReport(x int, y int, buttons uint8) error {
 }
 
 func (u *UsbGadget) absMouseReportLocked(x int, y int, buttons uint8) error {
+	if x < 0 {
+		x = 0
+	} else if x > 32767 {
+		x = 32767
+	}
+	if y < 0 {
+		y = 0
+	} else if y > 32767 {
+		y = 32767
+	}
+
 	err := u.absMouseWriteHidFile([]byte{
 		1,            // Report ID 1
 		buttons,      // Buttons
@@ -148,7 +170,7 @@ func (u *UsbGadget) releaseAbsMouseButtons() error {
 	u.hidLifecycle.RLock()
 	defer u.hidLifecycle.RUnlock()
 
-	if !u.enabledDevices.AbsoluteMouse {
+	if !u.HasAbsoluteMouse() {
 		return nil
 	}
 
@@ -165,7 +187,7 @@ func (u *UsbGadget) AbsMouseWheelReport(wheelY int8, wheelX int8) error {
 	u.hidLifecycle.RLock()
 	defer u.hidLifecycle.RUnlock()
 
-	if !u.enabledDevices.AbsoluteMouse {
+	if !u.HasAbsoluteMouse() {
 		return nil
 	}
 
@@ -181,6 +203,9 @@ func (u *UsbGadget) AbsMouseWheelReport(wheelY int8, wheelX int8) error {
 		2,            // Report ID 2
 		byte(wheelY), // Wheel Y (signed)
 		byte(wheelX), // Wheel X / AC Pan (signed)
+		0,            // Padding to match 6-byte report_length
+		0,
+		0,
 	})
 
 	u.resetUserInputTime()

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"time"
 )
 
 type gadgetConfigItem struct {
@@ -39,8 +40,8 @@ var defaultGadgetConfig = map[string]gadgetConfigItem{
 			"bcdDevice": "0x0100", // USB2
 		},
 		configAttrs: gadgetAttributes{
-			"MaxPower":     "250",  // in unit of 2mA
-			"bmAttributes": "0xa0", // bus-powered + remote wakeup
+			"MaxPower":     "100",  // 100 mA (1 USB unit load) for mobile OTG / iOS / Android compatibility
+			"bmAttributes": "0xe0", // self-powered + remote wakeup
 		},
 	},
 	"base_info": {
@@ -63,6 +64,8 @@ var defaultGadgetConfig = map[string]gadgetConfigItem{
 	"absolute_mouse": absoluteMouseConfig,
 	// relative mouse HID
 	"relative_mouse": relativeMouseConfig,
+	// digitizer touchscreen HID (Android / touch targets)
+	"touchscreen": touchscreenConfig,
 	// USB audio sink
 	"audio": audioConfig,
 	// mass storage
@@ -75,9 +78,11 @@ var defaultGadgetConfig = map[string]gadgetConfigItem{
 func (u *UsbGadget) isGadgetConfigItemEnabled(itemKey string) bool {
 	switch itemKey {
 	case "absolute_mouse":
-		return u.enabledDevices.AbsoluteMouse
+		return u.enabledDevices.AbsoluteMouse && !u.enabledDevices.Touchscreen
 	case "relative_mouse":
 		return u.enabledDevices.RelativeMouse
+	case "touchscreen":
+		return u.enabledDevices.Touchscreen
 	case "keyboard":
 		return u.enabledDevices.Keyboard
 	case "mass_storage_base":
@@ -259,6 +264,7 @@ func (u *UsbGadget) configureUsbGadgetLocked(resetUsb bool, forceRebind bool) (b
 	u.externalReady = u.prepareExternalFunction()
 	u.setExternalDeviceRevision()
 	disconnected := false
+	detached := false
 	adopted := false
 	err := u.WithTransaction(func() error {
 		u.tx.MountConfigFS()
@@ -285,7 +291,11 @@ func (u *UsbGadget) configureUsbGadgetLocked(resetUsb bool, forceRebind bool) (b
 				return nil
 			}
 			// Detach only our configfs gadget before updating its functions.
-			return os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte("\n"), 0644)
+			if err := os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte("\n"), 0644); err != nil {
+				return err
+			}
+			detached = true
+			return nil
 		}
 		if !resetUsb {
 			return nil
@@ -312,19 +322,56 @@ func (u *UsbGadget) configureUsbGadgetLocked(resetUsb bool, forceRebind bool) (b
 		// teardown so function drivers shut their endpoints down against a
 		// live controller.
 		u.ResetHIDFiles()
-		_ = softDisconnect(u.udc)
-		disconnected = true
-		u.tx.RebindUsb(true)
+		if u.controllerDevice == "" {
+			_ = softDisconnect(u.udc)
+			disconnected = true
+			if _, err := os.Stat(dwc3Path); err == nil {
+				u.tx.RebindUsb(true)
+				return nil
+			}
+		}
+		// Q1 Pro (controllerDevice != "") and non-DWC3 UDCs (dummy_hcd) must NOT
+		// call soft_connect("disconnect") or dwc3/unbind before UDC detach: in
+		// Linux 5.10 udc/core.c, soft_connect("disconnect") calls dwc3_gadget_stop()
+		// (free_irq) BEFORE fsg_unbind/usb_ep_disable, deadlocking ENDTRANSFER.
+		// Writing "\n" directly to configfs UDC runs usb_gadget_remove_driver()
+		// in the safe order: disconnect -> synchronize_irq -> unbind -> udc_stop.
+		if u.IsGadgetAttachedToUDC() {
+			if err := os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte("\n"), 0644); err != nil {
+				return err
+			}
+			detached = true
+			time.Sleep(100 * time.Millisecond)
+		}
 		return nil
 	})
 	if err != nil && disconnected {
 		_ = softConnect(u.udc)
 	}
-	// Either the rebind or the reconnect above re-enumerated the host.
-	if disconnected {
+	if err != nil && detached && !u.waitingForUDC.Load() && u.udc != "" {
+		_ = os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte(u.udc), 0644)
+	}
+	if err == nil {
+		u.publishActiveDevicesLocked()
+	}
+	// Either the rebind or the detach above re-enumerated the host; preserve
+	// handover state when adopting an already-live gadget without detaching.
+	if disconnected || detached {
 		u.resetHidHandover()
 	}
 	return adopted && err == nil, err
+}
+
+func (u *UsbGadget) publishActiveDevicesLocked() {
+	devCopy := u.enabledDevices
+	u.publishedDevices.Store(&devCopy)
+}
+
+func (u *UsbGadget) activeDevices() Devices {
+	if d := u.publishedDevices.Load(); d != nil {
+		return *d
+	}
+	return u.enabledDevices
 }
 
 // isGadgetLive reports whether the host can see the device as currently

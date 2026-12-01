@@ -2,6 +2,7 @@ package kvm
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/sync"
@@ -9,7 +10,10 @@ import (
 
 var errSessionInputRetired = errors.New("session input is retired")
 
-var sessionSwitchMu sync.Mutex
+var (
+	sessionSwitchMu   sync.Mutex
+	currentSessionPtr atomic.Pointer[Session]
+)
 
 func (s *Session) input(fn func() error) error {
 	if s == nil {
@@ -36,9 +40,14 @@ func (s *Session) retireInput() {
 }
 
 var releaseHeldInput = func() {
+	touchRightClickForwarded.Store(false)
 	gadget.CancelAllAutoReleaseTimers()
 	_ = rpcKeyboardReport(0, keyboardClearStateKeys)
 	_ = rpcHidReport(gadget.ReleaseMouseButtons)
+}
+
+func getCurrentSession() *Session {
+	return currentSessionPtr.Load()
 }
 
 func takeOverCurrentSession(next *Session) {
@@ -47,8 +56,16 @@ func takeOverCurrentSession(next *Session) {
 
 	prev := currentSession
 	currentSession = next
+	currentSessionPtr.Store(next)
 	syncQ1ControlLED(next)
 	cancelKeyboardMacro()
+	// Always reconcile VENC codec for the newly accepted owner (even if prev
+	// already closed so prev == nil, or next reached ICE Connected before takeover).
+	go func(s *Session) {
+		if getActiveSessions() > 0 {
+			ensureNativeVideoCodecForSession(s)
+		}
+	}(next)
 	if prev == nil {
 		return
 	}
@@ -73,5 +90,6 @@ func endSessionInput(s *Session) {
 	cancelKeyboardMacro()
 	releaseHeldInput()
 	currentSession = nil
+	currentSessionPtr.Store(nil)
 	syncQ1ControlLED(nil)
 }

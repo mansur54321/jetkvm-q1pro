@@ -186,6 +186,9 @@ func (m *Message) MouseReport() (MouseReport, error) {
 	if m.t != TypeMouseReport {
 		return MouseReport{}, fmt.Errorf("invalid message type: %d", m.t)
 	}
+	if len(m.d) != 3 {
+		return MouseReport{}, fmt.Errorf("invalid message length: %d", len(m.d))
+	}
 
 	return MouseReport{
 		DX:     int8(m.d[0]),

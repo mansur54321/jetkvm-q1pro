@@ -19,6 +19,9 @@ type hidHandover struct {
 	AbsPressed   bool `json:"abs_pressed"`
 	AbsX         int  `json:"abs_x"`
 	AbsY         int  `json:"abs_y"`
+	TouchDown    bool `json:"touch_down"`
+	TouchX       int  `json:"touch_x"`
+	TouchY       int  `json:"touch_y"`
 }
 
 var hidHandoverLock sync.Mutex
@@ -71,6 +74,9 @@ func (u *UsbGadget) resetHidHandover() {
 	u.relMouseLock.Lock()
 	u.relMouseButtons = 0
 	u.relMouseLock.Unlock()
+	u.touchscreenLock.Lock()
+	u.touchscreenDown = false
+	u.touchscreenLock.Unlock()
 	updateHidHandover(func(h *hidHandover) { *h = hidHandover{} })
 }
 
@@ -100,6 +106,15 @@ func (u *UsbGadget) adoptLiveGadget() {
 		u.absMouseLock.Unlock()
 		if err := u.AbsMouseReport(h.AbsX, h.AbsY, 0); err != nil {
 			u.log.Warn().Err(err).Msg("failed to release inherited absolute mouse buttons")
+		}
+	}
+	if ok && h.TouchDown {
+		u.touchscreenLock.Lock()
+		u.touchscreenDown = true
+		u.touchscreenX, u.touchscreenY = h.TouchX, h.TouchY
+		u.touchscreenLock.Unlock()
+		if err := u.TouchscreenReport(h.TouchX, h.TouchY, false); err != nil {
+			u.log.Warn().Err(err).Msg("failed to release inherited touchscreen contact")
 		}
 	}
 }

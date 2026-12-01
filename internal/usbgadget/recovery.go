@@ -54,6 +54,13 @@ func ShouldAttemptUSBRecovery(state string, desired bool, lastAttempt time.Time,
 	return lastAttempt.IsZero() || now.Sub(lastAttempt) >= USBRecoveryRetryInterval
 }
 
+// ShouldSkipSoftReconnectWhenHostAbsent prevents periodic soft_connect
+// disconnect/connect churn while the PHY confirms no USB host is attached and
+// the D+ pull-up is already asserted (avoiding disruption of phone USB-C PD/OTG).
+func ShouldSkipSoftReconnectWhenHostAbsent(hostKnown, hostPresent, pullupEnabled bool) bool {
+	return hostKnown && !hostPresent && pullupEnabled
+}
+
 const USBStateConfigured = "configured"
 
 const HidWriteTimeoutEscalationThreshold = 3

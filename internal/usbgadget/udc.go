@@ -180,6 +180,14 @@ func isPullupEnabled(udc string) bool {
 	return err == nil && on
 }
 
+// IsPullupEnabled reports whether the bound UDC currently asserts its D+ pull-up.
+func (u *UsbGadget) IsPullupEnabled() bool {
+	if u.waitingForUDC.Load() || u.udc == "" {
+		return false
+	}
+	return isPullupEnabled(u.udc)
+}
+
 func softDisconnect(udc string) error {
 	err := os.WriteFile(softConnectPath(udc), []byte("disconnect"), 0644)
 	if err == nil {
@@ -198,6 +206,12 @@ func (u *UsbGadget) SoftReconnect() error {
 
 	if u.waitingForUDC.Load() {
 		return syscall.ENODEV
+	}
+	if u.controllerDevice != "" {
+		// On Q1 Pro stock RV1106 kernel, soft_connect("disconnect") stops the
+		// DWC3 IRQ while composite functions remain bound; use clean ConfigFS
+		// UDC detach/reattach under hidLifecycle instead.
+		return u.withHIDRebind(func() error { return u.rebindUsb(true) })
 	}
 	if err := softDisconnect(u.udc); err != nil {
 		return err
@@ -222,6 +236,19 @@ func (u *UsbGadget) rebindUsb(ignoreUnbindError bool) error {
 	// from the previous bind would drop the fresh refcount to zero when they
 	// are finally closed, and every open after that fails with ENXIO.
 	u.ResetHIDFiles()
+	if u.controllerDevice != "" {
+		// On Q1 Pro stock RV1106 kernel, write "\n" directly to configfs UDC
+		// (without soft_connect("disconnect") or dwc3/unbind) so Linux runs
+		// disconnect -> synchronize_irq -> unbind -> udc_stop in safe order.
+		if u.IsGadgetAttachedToUDC() {
+			if err := os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte("\n"), 0644); err != nil && !ignoreUnbindError {
+				return err
+			}
+		}
+		u.resetHidHandover()
+		time.Sleep(150 * time.Millisecond)
+		return os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte(u.udc), 0644)
+	}
 	if err := rebindUsb(u.udc, ignoreUnbindError); err != nil {
 		return err
 	}
@@ -286,6 +313,9 @@ func (u *UsbGadget) IsUDCBound() (bool, error) {
 	if u.waitingForUDC.Load() {
 		return false, nil
 	}
+	if u.controllerDevice != "" {
+		return u.IsGadgetAttachedToUDC(), nil
+	}
 	udcFilePath := path.Join(dwc3Path, u.udc)
 	_, err := os.Stat(udcFilePath)
 	if err != nil {
@@ -336,6 +366,12 @@ func (u *UsbGadget) BindUDC() error {
 	if u.waitingForUDC.Load() {
 		return syscall.ENODEV
 	}
+	if u.controllerDevice != "" {
+		if err := os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte(u.udc), 0644); err != nil {
+			return fmt.Errorf("error attaching gadget to UDC: %w", err)
+		}
+		return nil
+	}
 	err := os.WriteFile(path.Join(dwc3Path, "bind"), []byte(u.udc), 0644)
 	if err != nil {
 		return fmt.Errorf("error binding UDC: %w", err)
@@ -347,6 +383,12 @@ func (u *UsbGadget) BindUDC() error {
 func (u *UsbGadget) UnbindUDC() error {
 	if u.waitingForUDC.Load() {
 		return syscall.ENODEV
+	}
+	if u.controllerDevice != "" {
+		if err := os.WriteFile(path.Join(u.kvmGadgetPath, "UDC"), []byte("\n"), 0644); err != nil {
+			return fmt.Errorf("error detaching gadget from UDC: %w", err)
+		}
+		return nil
 	}
 	_ = softDisconnect(u.udc)
 	err := os.WriteFile(path.Join(dwc3Path, "unbind"), []byte(u.udc), 0644)

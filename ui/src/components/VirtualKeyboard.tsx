@@ -86,6 +86,9 @@ function KeyboardWrapper() {
     (e: MouseEvent | TouchEvent) => {
       if (!keyboardRef.current) return;
       if (isDragging) {
+        if (e instanceof TouchEvent && e.cancelable) {
+          e.preventDefault();
+        }
         const clientX = e instanceof TouchEvent ? e.touches[0].clientX : e.clientX;
         const clientY = e instanceof TouchEvent ? e.touches[0].clientY : e.clientY;
 
@@ -123,7 +126,7 @@ function KeyboardWrapper() {
     document.addEventListener("touchend", endDrag);
 
     document.addEventListener("mousemove", onDrag);
-    document.addEventListener("touchmove", onDrag);
+    document.addEventListener("touchmove", onDrag, { passive: false });
 
     return () => {
       if (handle) {
@@ -171,27 +174,36 @@ function KeyboardWrapper() {
 
       // if they press any of the latching keys, we send a keypress down event and the release it automatically (on timer)
       if (latchingKeys.includes(key)) {
+        const hidKey = keys[key];
+        if (hidKey === undefined) return;
         console.debug(`Latching key pressed: ${key} sending down and delayed up pair`);
-        void handleKeyPress(keys[key], true);
-        setTimeout(() => void handleKeyPress(keys[key], false), 100);
+        void handleKeyPress(hidKey, true);
+        setTimeout(() => void handleKeyPress(hidKey, false), 100);
         return;
       }
 
       // if they press any of the dynamic keys, we send a keypress down event but we don't release it until they click it again
       if (Object.keys(modifiers).includes(key)) {
+        const hidKey = keys[key];
+        if (hidKey === undefined) return;
         const currentlyDown = keyNamesForDownKeys.includes(key);
         console.debug(
           `Dynamic key pressed: ${key} was currently down: ${currentlyDown}, toggling state`,
         );
-        void handleKeyPress(keys[key], !currentlyDown);
+        void handleKeyPress(hidKey, !currentlyDown);
         return;
       }
 
       // otherwise, just treat it as a down+up pair
       const cleanKey = key.replace(/[()]/g, "");
+      const hidKey = keys[cleanKey];
+      if (hidKey === undefined) {
+        console.warn(`Virtual key not mapped: ${cleanKey}`);
+        return;
+      }
       console.debug(`Regular key pressed: ${cleanKey} sending down and up pair`);
-      void handleKeyPress(keys[cleanKey], true);
-      setTimeout(() => void handleKeyPress(keys[cleanKey], false), 50);
+      void handleKeyPress(hidKey, true);
+      setTimeout(() => void handleKeyPress(hidKey, false), 50);
     },
     [executeMacro, handleKeyPress, keyNamesForDownKeys],
   );
