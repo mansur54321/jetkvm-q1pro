@@ -1,6 +1,6 @@
-# Install JetKVM R20 on the OrayBox Q1 Pro
+# Install JetKVM R21 on the OrayBox Q1 Pro
 
-[R20 release downloads](https://github.com/mansur54321/jetkvm-q1pro/releases/tag/v0.1.0-q1pro.20)
+[R21 release downloads](https://github.com/mansur54321/jetkvm-q1pro/releases/tag/v0.1.0-q1pro.21)
 
 ## Before you start
 
@@ -42,12 +42,12 @@ sudo apt-get install build-essential bison flex pkg-config perl curl zstd \
   python3 qemu-user squashfs-tools device-tree-compiler ca-certificates
 ```
 
-Download `jetkvm-q1pro-r20-install-kit.tar.gz` and `SHA256SUMS` from the release. Verify the archive's checksum before extracting it.
+Download `jetkvm-q1pro-r21-install-kit.tar.gz` and `SHA256SUMS` from the release. Verify the archive's checksum before extracting it.
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS
-tar -xzf jetkvm-q1pro-r20-install-kit.tar.gz
-cd jetkvm-q1pro-r20-install-kit
+tar -xzf jetkvm-q1pro-r21-install-kit.tar.gz
+cd jetkvm-q1pro-r21-install-kit
 ```
 
 Set `Q1_BACKUP` to the directory containing your two verified factory partition backups and their recorded checksums.
@@ -75,7 +75,7 @@ Use the SHA-256 you recorded when you checked the two boot partition reads. The 
 
 | File in `q1-install/` | Purpose |
 | --- | --- |
-| `jetkvm-q1pro-0.1.0-q1pro.20-linux-fullboot-sysupgrade.bin` | Install JetKVM from System Recovery Mode |
+| `jetkvm-q1pro-0.1.0-q1pro.21-linux-fullboot-sysupgrade.bin` | Install JetKVM from System Recovery Mode |
 | `fullboot-manifest.json` | Install image size and SHA-256 |
 | `factory-from-backup-linux-fullboot-sysupgrade.bin` | Restore factory software from your verified backup |
 | `factory-from-backup-fullboot-manifest.json` | Factory restoration image size and SHA-256 |

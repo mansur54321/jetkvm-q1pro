@@ -23,7 +23,7 @@ find static -type f \( -name '*.js' -o -name '*.css' -o -name '*.svg' \) -exec g
 The Q1 Pro build compiles headless (`HEADLESS=1`, no LVGL required) directly against the extracted RV1106 buildkit:
 
 ```sh
-make build_release BUILDKIT_PATH="$PWD/q1-build-inputs/sdk" HEADLESS=1 VERSION=0.5.20-q1pro.20 SKIP_NATIVE_IF_EXISTS=0
+make build_release BUILDKIT_PATH="$PWD/q1-build-inputs/sdk" HEADLESS=1 VERSION=0.5.21-q1pro.21 SKIP_NATIVE_IF_EXISTS=0
 file bin/jetkvm_app
 ```
 
