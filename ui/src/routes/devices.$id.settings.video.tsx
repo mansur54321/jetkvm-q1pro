@@ -20,9 +20,11 @@ interface EDIDPreset {
 }
 
 const streamQualityOptions = [
+  { value: "1.5", label: m.video_quality_ultra() },
   { value: "1", label: m.video_quality_high() },
-  { value: "0.5", label: m.video_quality_medium() },
-  { value: "0.1", label: m.video_quality_low() },
+  { value: "0.6", label: m.video_quality_balanced() },
+  { value: "0.3", label: m.video_quality_low() },
+  { value: "0.1", label: m.video_quality_bandwidth_saver() },
 ];
 
 const allCodecOptions = [
@@ -31,8 +33,10 @@ const allCodecOptions = [
   { value: "h264", label: m.video_codec_h264() },
 ];
 
-const receiverSupportsHEVC = globalThis.RTCRtpReceiver?.getCapabilities?.("video")
-  ?.codecs.some(codec => codec.mimeType.toLowerCase() === "video/h265") ?? false;
+const receiverSupportsHEVC =
+  globalThis.RTCRtpReceiver?.getCapabilities?.("video")?.codecs.some(
+    codec => codec.mimeType.toLowerCase() === "video/h265",
+  ) ?? false;
 
 export default function SettingsVideoRoute() {
   const fixedEdid = useCapability("fixed_edid");
@@ -50,11 +54,16 @@ export default function SettingsVideoRoute() {
   const codecOptions = allCodecOptions
     .map(option => ({
       ...option,
-      disabled: option.value !== "auto" &&
+      disabled:
+        option.value !== "auto" &&
         (!supportedCodecs?.includes(option.value) || (option.value === "h265" && !allowHEVC)),
     }))
-    .filter(option => !option.disabled || option.value === codecPreference ||
-      (manualHEVC && supportedCodecs?.includes(option.value)));
+    .filter(
+      option =>
+        !option.disabled ||
+        option.value === codecPreference ||
+        (manualHEVC && supportedCodecs?.includes(option.value)),
+    );
   let codecDescription = m.video_codec_description();
   if (manualHEVC && supportedCodecs?.includes("h265")) {
     if (!receiverSupportsHEVC) codecDescription = m.q1_codec_no_hevc();
@@ -110,7 +119,10 @@ export default function SettingsVideoRoute() {
     void send("getStreamQualityFactor", {}, (resp: JsonRpcResponse) => {
       setStreamQualityLoading(false);
       if ("error" in resp) return;
-      setStreamQuality(String(resp.result as number));
+      const num = resp.result as number;
+      // Snap legacy 0.5 ("medium") to nearest 0.6 ("balanced") in the select dropdown.
+      const matched = streamQualityOptions.find(o => Math.abs(Number(o.value) - num) < 0.05);
+      setStreamQuality(matched ? matched.value : num === 0.5 ? "0.6" : String(num));
     });
 
     void send("getVideoCodecPreference", {}, (resp: JsonRpcResponse) => {

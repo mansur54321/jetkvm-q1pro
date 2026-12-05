@@ -10,6 +10,7 @@ import {
   VideoState,
 } from "@hooks/stores";
 import { useHidRpc } from "@hooks/useHidRpc";
+import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
 import useKeyboard from "@hooks/useKeyboard";
 import { keys, modifiers } from "@/keyboardMappings";
 import { cx } from "@/cva.config";
@@ -33,6 +34,7 @@ export default function InfoBar() {
   const { keysDownState } = useHidStore();
   const { mouseX, mouseY, mouseMove } = useMouseStore();
   const { rpcHidStatus, rpcHidReady } = useHidRpc();
+  const { send } = useJsonRpc();
   const { handleKeyPress } = useKeyboard();
 
   const videoClientSize = useVideoStore(
@@ -47,7 +49,7 @@ export default function InfoBar() {
   const { isPasteInProgress } = useHidStore();
   const { keyboardLedState, usbState } = useHidStore();
   const { isTurnServerInUse, peerConnection, peerConnectionState, rpcDataChannel } = useRTCStore();
-  const { hdmiState, osServices } = useVideoStore();
+  const { hdmiState, osServices, width: videoWidth, height: videoHeight } = useVideoStore();
   const hasOsServices = useCapability("os_services");
 
   const keyboardAvailable =
@@ -61,17 +63,56 @@ export default function InfoBar() {
 
   const [videoCodec, setVideoCodec] = useState<string | null>(null);
   const [videoBitrate, setVideoBitrate] = useState<string | null>(null);
+  const [videoFps, setVideoFps] = useState<number | null>(null);
+  const [jitterMs, setJitterMs] = useState<number | null>(null);
+  const [q1TempC, setQ1TempC] = useState<number | null>(null);
+  const [q1CpuPct, setQ1CpuPct] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!debugMode || !peerConnection || peerConnectionState !== "connected") {
+    if (rpcDataChannel?.readyState !== "open") {
+      setQ1TempC(null);
+      setQ1CpuPct(null);
+      return;
+    }
+    let cancelled = false;
+    let supported = true;
+
+    const pollQ1 = () => {
+      if (cancelled || !supported || document.visibilityState === "hidden") return;
+      send("getQ1HardwareStatus", {}, (resp: JsonRpcResponse) => {
+        if (cancelled) return;
+        if ("error" in resp) {
+          supported = false;
+          return;
+        }
+        const st = resp.result as { cpuTempC?: number; cpuUsagePct?: number };
+        if (typeof st.cpuTempC === "number") setQ1TempC(st.cpuTempC);
+        if (typeof st.cpuUsagePct === "number") setQ1CpuPct(st.cpuUsagePct);
+      });
+    };
+
+    pollQ1();
+    const timer = setInterval(pollQ1, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [rpcDataChannel?.readyState, send]);
+
+  useEffect(() => {
+    if (!peerConnection || peerConnectionState !== "connected") {
       setVideoCodec(null);
       setVideoBitrate(null);
+      setVideoFps(null);
+      setJitterMs(null);
       return;
     }
 
     let cancelled = false;
     let lastBytes = 0;
     let lastTimestamp = 0;
+    let lastJbDelay = 0;
+    let lastJbEmitted = 0;
 
     async function extractStats() {
       const stats = await peerConnection!.getStats();
@@ -80,13 +121,34 @@ export default function InfoBar() {
         if (report.type === "inbound-rtp" && report.kind === "video") {
           codecId = report.codecId ?? null;
 
+          if (typeof report.framesPerSecond === "number") {
+            setVideoFps(Math.round(report.framesPerSecond));
+          }
+
+          const jbDelay =
+            typeof report.jitterBufferDelay === "number" ? report.jitterBufferDelay : 0;
+          const jbEmitted =
+            typeof report.jitterBufferEmittedCount === "number"
+              ? report.jitterBufferEmittedCount
+              : 0;
+          if (lastJbEmitted > 0 && jbEmitted > lastJbEmitted && jbDelay >= lastJbDelay) {
+            const ms = Math.round(((jbDelay - lastJbDelay) / (jbEmitted - lastJbEmitted)) * 1000);
+            setJitterMs(ms);
+          }
+          lastJbDelay = jbDelay;
+          lastJbEmitted = jbEmitted;
+
           const bytes = report.bytesReceived as number;
           const ts = report.timestamp as number;
           if (lastBytes > 0 && lastTimestamp > 0) {
             const deltaSec = (ts - lastTimestamp) / 1000;
             if (deltaSec > 0) {
               const kbps = ((bytes - lastBytes) * 8) / 1000 / deltaSec;
-              setVideoBitrate(`${Math.round(kbps)} kbps`);
+              if (kbps >= 1000) {
+                setVideoBitrate(`${(kbps / 1000).toFixed(1)} Mbps`);
+              } else {
+                setVideoBitrate(`${Math.round(kbps)} kbps`);
+              }
             }
           }
           lastBytes = bytes;
@@ -104,27 +166,19 @@ export default function InfoBar() {
       return false;
     }
 
-    // Stats may not be available immediately — retry a few times for codec,
-    // then keep polling for bitrate updates.
-    let codecResolved = false;
-    let attempts = 0;
-    const timer = setInterval(async () => {
+    const timer = setInterval(() => {
       if (cancelled) {
         clearInterval(timer);
         return;
       }
-      const found = await extractStats();
-      if (found && !codecResolved) codecResolved = true;
-      if (!codecResolved && attempts++ >= 10) {
-        clearInterval(timer);
-      }
-    }, 1000);
+      void extractStats();
+    }, 2000);
 
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [debugMode, peerConnection, peerConnectionState]);
+  }, [peerConnection, peerConnectionState]);
 
   const displayKeys = useMemo(() => {
     if (!showPressedKeys) return "";
@@ -219,6 +273,35 @@ export default function InfoBar() {
               <div className="flex w-[156px] items-center gap-x-1">
                 <span className="text-xs font-semibold">{m.info_paste_mode()}</span>
                 <span className="text-xs">{m.info_paste_enabled()}</span>
+              </div>
+            )}
+
+            {!debugMode &&
+              peerConnectionState === "connected" &&
+              videoWidth > 0 &&
+              videoHeight > 0 && (
+                <div className="hidden items-center gap-x-2 font-mono text-xs text-slate-600 sm:flex dark:text-slate-400">
+                  <span>{videoSize}</span>
+                  {videoFps !== null && <span>· {videoFps} fps</span>}
+                  {videoCodec && <span>· {videoCodec}</span>}
+                  {videoBitrate && <span>· {videoBitrate}</span>}
+                  {jitterMs !== null && <span>· {jitterMs} ms</span>}
+                </div>
+              )}
+
+            {q1TempC !== null && (
+              <div
+                className={cx(
+                  "hidden items-center gap-x-1.5 font-mono text-xs md:flex",
+                  q1TempC >= 85
+                    ? "font-semibold text-red-600 dark:text-red-400"
+                    : q1TempC >= 75
+                      ? "font-semibold text-amber-600 dark:text-amber-400"
+                      : "text-slate-600 dark:text-slate-400",
+                )}
+              >
+                <span>{q1TempC.toFixed(1)}°C</span>
+                {q1CpuPct !== null && <span>· {q1CpuPct.toFixed(0)}% CPU</span>}
               </div>
             )}
 

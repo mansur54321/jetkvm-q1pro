@@ -1,6 +1,7 @@
 package native
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -86,37 +87,21 @@ type annexBInfo struct {
 	pps      []byte
 }
 
-// classifyAnnexB inspects an Annex-B buffer using ONLY the active VENC codec's
-// NAL unit syntax (0 = H.264/AVC, 1 = H.265/HEVC) and extracts individual
-// VPS/SPS/PPS units so standalone sets never overwrite each other.
+var serverAnnexBStartCode3 = []byte{0, 0, 1}
+
+// classifyAnnexB inspects an Annex-B buffer in a single zero-alloc pass using
+// ONLY the active VENC codec's NAL unit syntax (0 = H.264/AVC, 1 = H.265/HEVC)
+// and extracts individual VPS/SPS/PPS units so standalone sets never overwrite
+// each other.
 func classifyAnnexB(codecType int, frame []byte) annexBInfo {
 	isH265 := codecType == 1
-	type span struct{ prefixStart, nalStart int }
-	var spans []span
-	for i := 0; i+3 < len(frame); i++ {
-		if frame[i] != 0 || frame[i+1] != 0 {
-			continue
-		}
-		if frame[i+2] == 1 {
-			spans = append(spans, span{i, i + 3})
-			i += 2
-		} else if frame[i+2] == 0 && i+4 < len(frame) && frame[i+3] == 1 {
-			spans = append(spans, span{i, i + 4})
-			i += 3
-		}
-	}
-
 	var info annexBInfo
-	for idx, sp := range spans {
-		if sp.nalStart >= len(frame) {
-			break
+	consume := func(prefixStart, nalStart, end int) {
+		if nalStart >= end {
+			return
 		}
-		end := len(frame)
-		if idx+1 < len(spans) {
-			end = spans[idx+1].prefixStart
-		}
-		unit := frame[sp.prefixStart:end]
-		b := frame[sp.nalStart]
+		unit := frame[prefixStart:end]
+		b := frame[nalStart]
 		if isH265 {
 			nt := (b >> 1) & 0x3f
 			switch {
@@ -141,26 +126,48 @@ func classifyAnnexB(codecType int, frame []byte) annexBInfo {
 			case nt <= 31:
 				info.hasSlice = true
 			}
-		} else {
-			nt := b & 0x1f
-			switch nt {
-			case 5:
-				info.hasKey = true
-				info.hasSlice = true
-			case 7:
-				info.hasSPS = true
-				if len(unit) <= 2048 {
-					info.sps = unit
-				}
-			case 8:
-				info.hasPPS = true
-				if len(unit) <= 2048 {
-					info.pps = unit
-				}
-			case 1, 2, 3, 4:
-				info.hasSlice = true
-			}
+			return
 		}
+		switch b & 0x1f {
+		case 5:
+			info.hasKey = true
+			info.hasSlice = true
+		case 7:
+			info.hasSPS = true
+			if len(unit) <= 2048 {
+				info.sps = unit
+			}
+		case 8:
+			info.hasPPS = true
+			if len(unit) <= 2048 {
+				info.pps = unit
+			}
+		case 1, 2, 3, 4:
+			info.hasSlice = true
+		}
+	}
+
+	prevPrefix, prevNal := -1, -1
+	search := 0
+	for search < len(frame) {
+		rel := bytes.Index(frame[search:], serverAnnexBStartCode3)
+		if rel < 0 {
+			break
+		}
+		idx := search + rel
+		prefixStart := idx
+		if idx > search && frame[idx-1] == 0 {
+			prefixStart = idx - 1
+		}
+		nalStart := idx + 3
+		if prevNal >= 0 {
+			consume(prevPrefix, prevNal, prefixStart)
+		}
+		prevPrefix, prevNal = prefixStart, nalStart
+		search = nalStart
+	}
+	if prevNal >= 0 {
+		consume(prevPrefix, prevNal, len(frame))
 	}
 	return info
 }

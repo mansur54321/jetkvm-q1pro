@@ -112,4 +112,18 @@ expect ble-authorized blue 0 0
 flock -u 7
 exec 7>&-
 expect after-ble-closed green 0 0
+
+echo status-only >/run/q1-led-mode
+sleep 6
+[ "$(cat "$led/eth:link/trigger")" = none ] && [ "$(cat "$led/eth:link/brightness")" = 0 ]
+[ "$(cat "$led/eth:act/trigger")" = none ] && [ "$(cat "$led/eth:act/brightness")" = 0 ]
+echo 'PASS status-only disables RJ45 Ethernet LEDs'
+
+echo off >/run/q1-led-mode
+expect stealth-off '' 0 0
+
+echo normal >/run/q1-led-mode
+expect restored-normal green 0 0
+[ "$(cat "$led/eth:link/trigger")" = netdev ] && [ "$(cat "$led/eth:act/trigger")" = netdev ]
+echo 'PASS restored RJ45 netdev LEDs after normal mode'
 TEST

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useCapability, useDeviceStore, useSettingsStore } from "@hooks/stores";
 import { JsonRpcError, JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
@@ -37,6 +37,8 @@ export default function SettingsAdvancedRoute() {
   const [showFactoryResetConfirm, setShowFactoryResetConfirm] = useState(false);
   const [versionChangeAcknowledged, setVersionChangeAcknowledged] = useState(false);
   const [customVersionUpdateLoading, setCustomVersionUpdateLoading] = useState(false);
+  const [importingConfig, setImportingConfig] = useState(false);
+  const configFileInputRef = useRef<HTMLInputElement>(null);
   const settings = useSettingsStore();
   const shell = useCapability("shell");
   // A device that keeps its image files on a removable card keeps them through a reset.
@@ -120,6 +122,52 @@ export default function SettingsAdvancedRoute() {
     },
     [getUsbEmulationState, send],
   );
+
+  const handleExportConfig = useCallback(async () => {
+    try {
+      const resp = await fetch("/device/config/export", { credentials: "same-origin" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "jetkvm-config-backup.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notifications.success(m.advanced_backup_exported());
+    } catch (err) {
+      notifications.error(m.advanced_backup_import_error({ error: String(err) }));
+    }
+  }, []);
+
+  const handleImportConfigFile = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setImportingConfig(true);
+    try {
+      const text = await file.text();
+      const resp = await fetch("/device/config/import", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: text,
+      });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `HTTP ${resp.status}`);
+      }
+      notifications.success(m.advanced_backup_imported());
+    } catch (err) {
+      notifications.error(
+        m.advanced_backup_import_error({ error: err instanceof Error ? err.message : String(err) }),
+      );
+    } finally {
+      setImportingConfig(false);
+    }
+  }, []);
 
   const handleFactoryReset = useCallback(() => {
     send("factoryReset", {}, (resp: JsonRpcResponse) => {
@@ -474,6 +522,36 @@ export default function SettingsAdvancedRoute() {
               checked={localLoopbackOnly}
               onChange={e => handleLoopbackOnlyModeChange(e.target.checked)}
             />
+          </SettingsItem>
+        )}
+
+        {isOnDevice && (
+          <SettingsItem
+            title={m.advanced_backup_title()}
+            description={m.advanced_backup_description()}
+          >
+            <div className="flex items-center gap-x-2">
+              <input
+                ref={configFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={e => void handleImportConfigFile(e)}
+              />
+              <Button
+                size="SM"
+                theme="light"
+                text={m.advanced_backup_export()}
+                onClick={() => void handleExportConfig()}
+              />
+              <Button
+                size="SM"
+                theme="light"
+                disabled={importingConfig}
+                text={m.advanced_backup_import()}
+                onClick={() => configFileInputRef.current?.click()}
+              />
+            </div>
           </SettingsItem>
         )}
 

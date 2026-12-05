@@ -26,6 +26,7 @@ export default function PasteModal() {
   const { isPasteInProgress } = useHidStore();
   const [textValue, setTextValue] = useState("");
   const [hideText, setHideText] = useState(false);
+  const [sendEnterAfter, setSendEnterAfter] = useState(false);
   const { setDisableVideoFocusTrap, pendingPasteText, setPendingPasteText } = useUiStore();
 
   const { send } = useJsonRpc();
@@ -91,7 +92,12 @@ export default function PasteModal() {
 
     try {
       // An OS Services clipboard pastes the text whole; without one it is typed.
-      if ((await pasteViaGuest(text)) !== "unavailable") return;
+      if ((await pasteViaGuest(text)) !== "unavailable") {
+        if (sendEnterAfter) {
+          await executeMacro([{ keys: ["Enter"], modifiers: null, delay }]);
+        }
+        return;
+      }
 
       const macroSteps: MacroStep[] = [];
 
@@ -132,6 +138,10 @@ export default function PasteModal() {
         if (deadKey) macroSteps.push({ keys: ["Space"], modifiers: null, delay });
       }
 
+      if (sendEnterAfter) {
+        macroSteps.push({ keys: ["Enter"], modifiers: null, delay });
+      }
+
       if (macroSteps.length > 0) {
         await executeMacro(macroSteps);
       }
@@ -139,7 +149,7 @@ export default function PasteModal() {
       console.error("Failed to paste text:", error);
       notifications.error(m.paste_modal_failed_paste({ error: String(error) }));
     }
-  }, [selectedKeyboard, executeMacro, delay, textValue, pasteViaGuest]);
+  }, [selectedKeyboard, executeMacro, delay, textValue, pasteViaGuest, sendEnterAfter]);
 
   useEffect(() => {
     TextAreaRef.current?.focus();
@@ -228,6 +238,32 @@ export default function PasteModal() {
                         </span>
                       </div>
                     )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                  <label className="flex cursor-pointer items-center gap-1.5 select-none">
+                    <input
+                      type="checkbox"
+                      checked={sendEnterAfter}
+                      onChange={e => setSendEnterAfter(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-400 accent-blue-600"
+                    />
+                    <span>{m.paste_modal_send_enter()}</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {m.paste_modal_speed()}:
+                    </span>
+                    <select
+                      aria-label={m.paste_modal_speed()}
+                      value={String(delayValue)}
+                      onChange={e => setDelayValue(Number(e.target.value))}
+                      className="rounded border border-slate-800/20 bg-white px-1.5 py-0.5 text-xs text-slate-900 dark:border-slate-300/20 dark:bg-slate-800 dark:text-slate-100"
+                    >
+                      <option value="5">{m.paste_modal_speed_fast()}</option>
+                      <option value="20">{m.paste_modal_speed_normal()}</option>
+                      <option value="50">{m.paste_modal_speed_slow()}</option>
+                    </select>
                   </div>
                 </div>
                 <div className={cx("text-xs text-slate-600 dark:text-slate-400", delayClassName)}>

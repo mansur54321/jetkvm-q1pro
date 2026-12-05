@@ -10,4 +10,7 @@ func initPrometheus() {
 	// A Prometheus metrics endpoint.
 	version.Version = builtAppVersion
 	prometheus.MustRegister(versioncollector.NewCollector("jetkvm"))
+	if isQ1Pro() {
+		registerQ1Metrics()
+	}
 }

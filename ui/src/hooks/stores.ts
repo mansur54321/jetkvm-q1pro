@@ -571,6 +571,12 @@ export interface SettingsState {
 
   hideStatusBar: boolean;
   setHideStatusBar: (hide: boolean) => void;
+
+  audioMuted: boolean;
+  setAudioMuted: (muted: boolean) => void;
+
+  audioVolume: number;
+  setAudioVolume: (volume: number) => void;
 }
 
 export const useSettingsStore = create(
@@ -584,7 +590,8 @@ export const useSettingsStore = create(
 
       mouseSensitivity: 1,
       mouseSensitivityManual: false,
-      setMouseSensitivity: (value: number) => set({ mouseSensitivity: value, mouseSensitivityManual: true }),
+      setMouseSensitivity: (value: number) =>
+        set({ mouseSensitivity: value, mouseSensitivityManual: true }),
       setMouseSensitivityAuto: (value: number) =>
         set(state => (state.mouseSensitivityManual ? state : { mouseSensitivity: value })),
 
@@ -635,6 +642,12 @@ export const useSettingsStore = create(
 
       hideStatusBar: false,
       setHideStatusBar: (hide: boolean) => set({ hideStatusBar: hide }),
+
+      audioMuted: false,
+      setAudioMuted: (muted: boolean) => set({ audioMuted: muted }),
+
+      audioVolume: 1.0,
+      setAudioVolume: (volume: number) => set({ audioVolume: Math.min(1, Math.max(0, volume)) }),
     }),
     {
       name: "settings",

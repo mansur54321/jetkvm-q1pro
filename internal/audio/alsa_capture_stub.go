@@ -12,4 +12,6 @@ func OpenALSACapture(device string) (*ALSACapture, error) {
 
 func (*ALSACapture) ReadEncoded(Codec) ([]byte, error) { return nil, ErrNoAudioData }
 
+func (*ALSACapture) InputSampleRate() (int, bool) { return CaptureSampleRate, false }
+
 func (*ALSACapture) Close() error { return nil }

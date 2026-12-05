@@ -138,7 +138,9 @@ export default function WebRTCVideo({
     osServices && (videoSource === "switching_to_guest" || videoSource === "switching_to_physical");
   const [sourceSwitchTimedOut, setSourceSwitchTimedOut] = useState(false);
   const showSourceSwitchOverlay = isSourceSwitching && !sourceSwitchTimedOut;
-  const rawHdmiError = ["no_lock", "no_signal", "out_of_range", "device_unavailable"].includes(hdmiState);
+  const rawHdmiError = ["no_lock", "no_signal", "out_of_range", "device_unavailable"].includes(
+    hdmiState,
+  );
   const [isInitialHdmiErrorGraceActive, setIsInitialHdmiErrorGraceActive] = useState(false);
   const hdmiError = rawHdmiError && !isInitialHdmiErrorGraceActive;
 
@@ -288,7 +290,9 @@ export default function WebRTCVideo({
     // gating on navigator.permissions.query("pointer-lock"), which throws in
     // Safari and Firefox and breaks user-activation checks on macOS Safari.
     try {
-      const maybePromise = videoElm.current.requestPointerLock() as unknown as Promise<void> | undefined;
+      const maybePromise = videoElm.current.requestPointerLock() as unknown as
+        | Promise<void>
+        | undefined;
       if (maybePromise && typeof maybePromise.catch === "function") {
         maybePromise.catch(err => {
           if (err && (err.name === "NotSupportedError" || err.name === "SecurityError")) {
@@ -297,7 +301,10 @@ export default function WebRTCVideo({
         });
       }
     } catch (err) {
-      if (err instanceof DOMException && (err.name === "NotSupportedError" || err.name === "SecurityError")) {
+      if (
+        err instanceof DOMException &&
+        (err.name === "NotSupportedError" || err.name === "SecurityError")
+      ) {
         setPointerLockUnsupported(true);
       }
     }
@@ -398,7 +405,10 @@ export default function WebRTCVideo({
 
   // Keep full active video frame (1:1 object-contain) without content-based
   // black-bar guessing so dark wallpapers or players never shift absolute clicks.
-  const contentRect = useMemo<VideoContentRect>(() => ({ left: 0, right: 1, top: 0, bottom: 1 }), []);
+  const contentRect = useMemo<VideoContentRect>(
+    () => ({ left: 0, right: 1, top: 0, bottom: 1 }),
+    [],
+  );
   const activeTouchesRef = useRef(
     new Map<number, { x: number; y: number; startX: number; startY: number }>(),
   );
@@ -415,7 +425,14 @@ export default function WebRTCVideo({
         videoHeight,
         contentRect,
       }),
-    [getAbsMouseMoveHandler, videoClientWidth, videoClientHeight, videoWidth, videoHeight, contentRect],
+    [
+      getAbsMouseMoveHandler,
+      videoClientWidth,
+      videoClientHeight,
+      videoWidth,
+      videoHeight,
+      contentRect,
+    ],
   );
 
   const relMouseMoveHandler = useMemo(() => getRelMouseMoveHandler(), [getRelMouseMoveHandler]);
@@ -668,7 +685,10 @@ export default function WebRTCVideo({
       const elm = audioElm.current;
       if (!elm || !mediaStream || !audioEnabled) return;
 
+      const { audioMuted, audioVolume } = useSettingsStore.getState();
       elm.srcObject = mediaStream;
+      elm.muted = audioMuted;
+      elm.volume = Math.min(1, Math.max(0, audioVolume));
       elm
         .play()
         .then(() => setAudioAutoplayBlocked(false))
@@ -685,6 +705,66 @@ export default function WebRTCVideo({
     },
     [mediaStream, mediaStreamTrackVersion, audioEnabled],
   );
+
+  // Keep live <audio> mute/volume synchronized immediately without reconnecting WebRTC.
+  useEffect(() => {
+    const elm = audioElm.current;
+    if (!elm) return;
+    elm.muted = settings.audioMuted;
+    elm.volume = Math.min(1, Math.max(0, settings.audioVolume));
+  }, [settings.audioMuted, settings.audioVolume, audioEnabled]);
+
+  const captureScreenshot = useCallback(async (mode: "copy" | "download") => {
+    const video = videoElm.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      notifications.error(m.screenshot_failed());
+      return;
+    }
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("canvas unavailable");
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/png"));
+      if (!blob) throw new Error("png encode failed");
+
+      const triggerDownload = () => {
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, "0");
+        const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `jetkvm-${stamp}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        notifications.success(m.screenshot_downloaded());
+      };
+
+      if (
+        mode === "copy" &&
+        typeof ClipboardItem !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.write === "function"
+      ) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          notifications.success(m.screenshot_copied());
+          return;
+        } catch {
+          // Clipboard image write requires HTTPS/secure context; fall back cleanly to download.
+        }
+      }
+      triggerDownload();
+    } catch {
+      notifications.error(m.screenshot_failed());
+    }
+  }, []);
 
   // A paste event only reaches the document when Ctrl+Shift+V was left to
   // its default action above (plain Ctrl+V is cancelled and forwarded), or
@@ -902,7 +982,10 @@ export default function WebRTCVideo({
           } else if (activeTouchesRef.current.size >= 2) {
             // Divide by active finger count so each finger's pointermove contributes
             // proportionally instead of doubling two-finger scroll speed.
-            sendWheelPixels(-dy / activeTouchesRef.current.size, -dx / activeTouchesRef.current.size);
+            sendWheelPixels(
+              -dy / activeTouchesRef.current.size,
+              -dx / activeTouchesRef.current.size,
+            );
           }
           return;
         }
@@ -1103,7 +1186,11 @@ export default function WebRTCVideo({
       <div className="flex min-h-[39.5px] flex-col">
         <div className="flex flex-col">
           <fieldset disabled={peerConnection?.connectionState !== "connected"} className="contents">
-            <Actionbar requestFullscreen={requestFullscreen} />
+            <Actionbar
+              requestFullscreen={requestFullscreen}
+              captureScreenshot={captureScreenshot}
+              audioEnabled={audioEnabled}
+            />
             <MacroBar />
           </fieldset>
         </div>
@@ -1141,16 +1228,19 @@ export default function WebRTCVideo({
                         disablePictureInPicture
                         controlsList="nofullscreen"
                         style={videoStyle}
-                        className={cx("h-full w-full touch-none select-none object-contain transition-all duration-1000", {
-                          "cursor-none": settings.isCursorHidden,
-                          "pointer-events-none": isOcrMode,
-                          "opacity-0!":
-                            isVideoLoading ||
-                            hdmiError ||
-                            hasConnectionIssues ||
-                            peerConnectionState !== "connected",
-                          "animate-slideUpFade": isPlaying,
-                        })}
+                        className={cx(
+                          "h-full w-full touch-none object-contain transition-all duration-1000 select-none",
+                          {
+                            "cursor-none": settings.isCursorHidden,
+                            "pointer-events-none": isOcrMode,
+                            "opacity-0!":
+                              isVideoLoading ||
+                              hdmiError ||
+                              hasConnectionIssues ||
+                              peerConnectionState !== "connected",
+                            "animate-slideUpFade": isPlaying,
+                          },
+                        )}
                       />
                       {audioEnabled && <audio ref={audioElm} autoPlay playsInline hidden />}
                       <OcrOverlay />

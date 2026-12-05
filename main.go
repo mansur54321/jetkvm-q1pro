@@ -48,6 +48,7 @@ func Main() {
 	LoadConfig()
 	if isQ1Pro() {
 		syncQ1ControlLED(nil)
+		_ = applyQ1LedMode(config.Q1LedMode)
 		if q1Tailscale.Enabled() {
 			control := config.TailscaleControlURL
 			go func() {

@@ -6,14 +6,18 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/q1wifi"
 	q1ble "github.com/jetkvm/kvm/tools/q1pro-ble"
 )
 
+var q1WifiStation atomic.Pointer[q1wifi.Station]
+
 func registerQ1Wifi(ctx context.Context) {
 	station := q1wifi.New("/run/wpa_supplicant/wlan0", "/userdata/jetkvm/wifi.conf")
+	q1WifiStation.Store(station)
 	ble := q1ble.New("/userdata/jetkvm/ble-wifi-handoff", func() bool { return q1LocalAuthMode() != "" }, func(ctx context.Context, ssid, password string) (string, error) {
 		var address string
 		err := station.Provision(ssid, password, func() error {

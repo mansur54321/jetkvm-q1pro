@@ -13,8 +13,26 @@ configure_port_led() {
     echo "$3" >"$led/tx" || return 1
 }
 
+disable_port_led() {
+    led=/sys/class/leds/eth:$1
+    [ -w "$led/trigger" ] && [ -w "$led/brightness" ] || return 1
+    echo none >"$led/trigger" || return 1
+    echo 0 >"$led/brightness" || return 1
+}
+
+led_mode() {
+    if [ -r /run/q1-led-mode ]; then
+        IFS= read -r m </run/q1-led-mode 2>/dev/null || m=normal
+        case "$m" in
+            normal|status-only|off) echo "$m"; return;;
+        esac
+    fi
+    echo normal
+}
+
 show_state() {
     case "$1" in
+        off) colors=''; on=0; off=0;;
         boot) colors=red; on=0; off=0;;
         offline) colors=red; on=300; off=300;;
         address) colors='red green'; on=0; off=0;;
@@ -101,12 +119,33 @@ case "${1:-monitor}" in
     *) exit 2;;
 esac
 previous=
+prev_mode=
 link_ready=0
 act_ready=0
 while :; do
-    if [ "$link_ready" = 0 ] && configure_port_led link 1 0; then link_ready=1; fi
-    if [ "$act_ready" = 0 ] && configure_port_led act 0 1; then act_ready=1; fi
-    current=$(state)
-    if [ "$current" != "$previous" ] && show_state "$current"; then previous=$current; fi
-    sleep 3
+    mode=$(led_mode)
+    if [ "$mode" != "$prev_mode" ]; then
+        prev_mode=$mode
+        previous=
+        if [ "$mode" = normal ]; then
+            link_ready=0
+            act_ready=0
+        else
+            disable_port_led link || :
+            disable_port_led act || :
+            link_ready=1
+            act_ready=1
+        fi
+    fi
+    if [ "$mode" = normal ]; then
+        if [ "$link_ready" = 0 ] && configure_port_led link 1 0; then link_ready=1; fi
+        if [ "$act_ready" = 0 ] && configure_port_led act 0 1; then act_ready=1; fi
+    fi
+    if [ "$mode" = off ]; then
+        if [ "$previous" != off ] && show_state off; then previous=off; fi
+    else
+        current=$(state)
+        if [ "$current" != "$previous" ] && show_state "$current"; then previous=$current; fi
+    fi
+    sleep 5
 done

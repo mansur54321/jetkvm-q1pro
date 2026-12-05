@@ -16,14 +16,19 @@ while read -r mod; do
     if [ ! -d "/sys/module/$mod" ]; then
         extra=""
         # Keep the AIC8800 radio out of deep power-save so Wi-Fi stays reachable
-        # for incoming ARP/HTTP/WireGuard after Ethernet is unplugged.
+        # for incoming ARP/HTTP/WireGuard after Ethernet is unplugged, and
+        # silence periodic driver debug printks (aicwf_dbg_level=0) to avoid
+        # dmesg spam and RX/TX jitter.
         if [ "$mod" = "aic8800_fdrv" ]; then
-            extra="ps_on=0 dpsm=0"
+            extra="ps_on=0 dpsm=0 aicwf_dbg_level=0"
         fi
         if ! insmod "$modules/$mod.ko" $extra && { [ -z "$extra" ] || ! insmod "$modules/$mod.ko"; }; then
             echo "Wi-Fi module failed: $mod" >&2
             sleep 10
             exit 1
+        fi
+        if [ "$mod" = "aic8800_fdrv" ] && [ -w /sys/module/aic8800_fdrv/parameters/aicwf_dbg_level ]; then
+            echo 0 >/sys/module/aic8800_fdrv/parameters/aicwf_dbg_level || true
         fi
     fi
 done </etc/jetkvm-wifi-modules

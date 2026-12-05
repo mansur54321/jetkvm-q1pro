@@ -1,6 +1,7 @@
 package kvm
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -96,9 +97,12 @@ type videoFrameNALInfo struct {
 	pps         []byte
 }
 
-// inspectVideoNALs classifies an Annex-B encoded buffer and extracts individual
-// VPS/SPS/PPS NAL units (with start codes) so a freshly connected or resyncing
-// decoder always receives a complete parameter-set prefix before an IDR.
+var annexBStartCode3 = []byte{0, 0, 1}
+
+// inspectVideoNALs classifies an Annex-B encoded buffer in a single zero-alloc
+// pass and extracts individual VPS/SPS/PPS NAL units (with start codes) so a
+// freshly connected or resyncing decoder always receives a complete
+// parameter-set prefix before an IDR.
 func inspectVideoNALs(codecMimeType string, frame []byte) videoFrameNALInfo {
 	isH264 := strings.EqualFold(codecMimeType, webrtc.MimeTypeH264)
 	isH265 := strings.EqualFold(codecMimeType, webrtc.MimeTypeH265)
@@ -106,38 +110,15 @@ func inspectVideoNALs(codecMimeType string, frame []byte) videoFrameNALInfo {
 		return videoFrameNALInfo{hasKeyframe: true}
 	}
 
-	type nalSpan struct {
-		prefixStart int
-		nalStart    int
-	}
-	var spans []nalSpan
-	for i := 0; i+3 < len(frame); i++ {
-		if frame[i] != 0 || frame[i+1] != 0 {
-			continue
-		}
-		if frame[i+2] == 1 {
-			spans = append(spans, nalSpan{prefixStart: i, nalStart: i + 3})
-			i += 2
-		} else if frame[i+2] == 0 && i+4 < len(frame) && frame[i+3] == 1 {
-			spans = append(spans, nalSpan{prefixStart: i, nalStart: i + 4})
-			i += 3
-		}
-	}
-
 	var info videoFrameNALInfo
-	for idx, sp := range spans {
-		if sp.nalStart >= len(frame) {
-			break
+	consume := func(prefixStart, nalStart, end int) {
+		if nalStart >= end {
+			return
 		}
-		end := len(frame)
-		if idx+1 < len(spans) {
-			end = spans[idx+1].prefixStart
-		}
-		nalUnit := frame[sp.prefixStart:end]
-		hdr := frame[sp.nalStart]
+		nalUnit := frame[prefixStart:end]
+		hdr := frame[nalStart]
 		if isH264 {
-			nalType := hdr & 0x1f
-			switch nalType {
+			switch hdr & 0x1f {
 			case 5:
 				info.hasKeyframe = true
 				info.hasSlice = true
@@ -154,31 +135,54 @@ func inspectVideoNALs(codecMimeType string, frame []byte) videoFrameNALInfo {
 			case 1, 2, 3, 4:
 				info.hasSlice = true
 			}
-		} else {
-			nalType := (hdr >> 1) & 0x3f
-			switch {
-			case nalType == 19 || nalType == 20 || nalType == 21:
-				info.hasKeyframe = true
-				info.hasSlice = true
-			case nalType == 32:
-				info.hasVPS = true
-				if len(nalUnit) <= 2048 {
-					info.vps = nalUnit
-				}
-			case nalType == 33:
-				info.hasSPS = true
-				if len(nalUnit) <= 2048 {
-					info.sps = nalUnit
-				}
-			case nalType == 34:
-				info.hasPPS = true
-				if len(nalUnit) <= 2048 {
-					info.pps = nalUnit
-				}
-			case nalType <= 31:
-				info.hasSlice = true
-			}
+			return
 		}
+		nalType := (hdr >> 1) & 0x3f
+		switch {
+		case nalType == 19 || nalType == 20 || nalType == 21:
+			info.hasKeyframe = true
+			info.hasSlice = true
+		case nalType == 32:
+			info.hasVPS = true
+			if len(nalUnit) <= 2048 {
+				info.vps = nalUnit
+			}
+		case nalType == 33:
+			info.hasSPS = true
+			if len(nalUnit) <= 2048 {
+				info.sps = nalUnit
+			}
+		case nalType == 34:
+			info.hasPPS = true
+			if len(nalUnit) <= 2048 {
+				info.pps = nalUnit
+			}
+		case nalType <= 31:
+			info.hasSlice = true
+		}
+	}
+
+	prevPrefix, prevNal := -1, -1
+	search := 0
+	for search < len(frame) {
+		rel := bytes.Index(frame[search:], annexBStartCode3)
+		if rel < 0 {
+			break
+		}
+		idx := search + rel
+		prefixStart := idx
+		if idx > search && frame[idx-1] == 0 {
+			prefixStart = idx - 1
+		}
+		nalStart := idx + 3
+		if prevNal >= 0 {
+			consume(prevPrefix, prevNal, prefixStart)
+		}
+		prevPrefix, prevNal = prefixStart, nalStart
+		search = nalStart
+	}
+	if prevNal >= 0 {
+		consume(prevPrefix, prevNal, len(frame))
 	}
 	return info
 }

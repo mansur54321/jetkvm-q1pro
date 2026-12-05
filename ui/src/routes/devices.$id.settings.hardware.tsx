@@ -16,6 +16,7 @@ import { m } from "@localizations/messages.js";
 
 interface Q1HardwareStatus {
   cpuTempC?: number;
+  cpuUsagePct?: number;
   voltageMv?: number;
   currentMa?: number;
   powerMw?: number;
@@ -23,16 +24,37 @@ interface Q1HardwareStatus {
   memAvailableKiB: number;
   cmaTotalKiB: number;
   cmaFreeKiB: number;
+  cmaAllocatedKiB?: number;
+  storageTotalKiB?: number;
+  storageFreeKiB?: number;
+  uptimeSec?: number;
+  loadAvg1m?: number;
+  hwRevision?: string;
+  ledMode?: string;
   bridgeFwVer?: string;
   dpHpdIn?: boolean;
   pdPower?: boolean;
   usbOtgMode?: string;
   usbState?: string;
   usbSpeed?: string;
+  audioInputRateHz?: number;
+  audioResampling?: boolean;
+  wifiConnected?: boolean;
+  wifiRssiDbm?: number;
+  wifiChannel?: number;
 }
 
 function formatMiB(kib: number): string {
   return `${(kib / 1024).toFixed(1)} MiB`;
+}
+
+function formatUptime(sec: number): string {
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m ${sec % 60}s`;
 }
 
 export default function SettingsHardwareRoute() {
@@ -43,13 +65,37 @@ export default function SettingsHardwareRoute() {
   const [powerSavingEnabled, setPowerSavingEnabled] = useState(false);
   const [q1Status, setQ1Status] = useState<Q1HardwareStatus | null>(null);
   const [resettingBridge, setResettingBridge] = useState(false);
+  const [ledMode, setLedMode] = useState("normal");
+  const [ledModeSaving, setLedModeSaving] = useState(false);
 
   const fetchQ1HardwareStatus = useCallback(() => {
     send("getQ1HardwareStatus", {}, (resp: JsonRpcResponse) => {
       if ("error" in resp) return;
-      setQ1Status(resp.result as Q1HardwareStatus);
+      const st = resp.result as Q1HardwareStatus;
+      setQ1Status(st);
+      if (st.ledMode) setLedMode(st.ledMode);
     });
   }, [send]);
+
+  const handleLedModeChange = (nextMode: string) => {
+    const prev = ledMode;
+    setLedMode(nextMode);
+    setLedModeSaving(true);
+    send("setQ1LedMode", { mode: nextMode }, (resp: JsonRpcResponse) => {
+      setLedModeSaving(false);
+      if ("error" in resp) {
+        setLedMode(prev);
+        notifications.error(
+          m.q1_hardware_led_mode_error({
+            error: resp.error.data || resp.error.message || m.unknown_error(),
+          }),
+        );
+        return;
+      }
+      notifications.success(m.q1_hardware_led_mode_updated());
+      fetchQ1HardwareStatus();
+    });
+  };
 
   const handleResetDisplayPortBridge = () => {
     setResettingBridge(true);
@@ -66,7 +112,9 @@ export default function SettingsHardwareRoute() {
       setResettingBridge(false);
       if ("error" in resp) {
         notifications.error(
-          m.q1_hardware_dp_reset_error({ error: resp.error.data || resp.error.message || m.unknown_error() }),
+          m.q1_hardware_dp_reset_error({
+            error: resp.error.data || resp.error.message || m.unknown_error(),
+          }),
         );
         return;
       }
@@ -227,19 +275,21 @@ export default function SettingsHardwareRoute() {
                     {m.q1_hardware_power()}
                   </div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-white">
-                    {[
-                      q1Status.voltageMv !== undefined
-                        ? `${(q1Status.voltageMv / 1000).toFixed(2)} V`
-                        : null,
-                      q1Status.currentMa !== undefined
-                        ? `${q1Status.currentMa.toFixed(0)} mA`
-                        : null,
-                      q1Status.powerMw !== undefined
-                        ? `${(q1Status.powerMw / 1000).toFixed(2)} W`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+                    {Math.abs(q1Status.voltageMv ?? 0) < 50 && Math.abs(q1Status.currentMa ?? 0) < 2
+                      ? m.q1_hardware_no_pd_load()
+                      : [
+                          q1Status.voltageMv !== undefined
+                            ? `${(q1Status.voltageMv / 1000).toFixed(2)} V`
+                            : null,
+                          q1Status.currentMa !== undefined
+                            ? `${q1Status.currentMa.toFixed(0)} mA`
+                            : null,
+                          q1Status.powerMw !== undefined
+                            ? `${(q1Status.powerMw / 1000).toFixed(2)} W`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                   </div>
                 </div>
               )}
@@ -263,6 +313,64 @@ export default function SettingsHardwareRoute() {
                 </div>
               </div>
             )}
+            {q1Status && (q1Status.storageTotalKiB ?? 0) > 0 && (
+              <div className="rounded-md border border-slate-800/15 bg-white px-3 py-2.5 dark:border-slate-300/15 dark:bg-slate-900">
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  {m.q1_hardware_storage()}
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                  {formatMiB(q1Status.storageFreeKiB ?? 0)} /{" "}
+                  {formatMiB(q1Status.storageTotalKiB ?? 0)}
+                </div>
+              </div>
+            )}
+            {q1Status && q1Status.uptimeSec !== undefined && (
+              <div className="rounded-md border border-slate-800/15 bg-white px-3 py-2.5 dark:border-slate-300/15 dark:bg-slate-900">
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  {m.q1_hardware_uptime_cpu()}
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                  {[
+                    formatUptime(q1Status.uptimeSec),
+                    q1Status.cpuUsagePct !== undefined
+                      ? `CPU ${q1Status.cpuUsagePct.toFixed(1)}%`
+                      : null,
+                    q1Status.hwRevision ?? null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              </div>
+            )}
+            {q1Status && q1Status.wifiConnected && q1Status.wifiRssiDbm !== undefined && (
+              <div className="rounded-md border border-slate-800/15 bg-white px-3 py-2.5 dark:border-slate-300/15 dark:bg-slate-900">
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  {m.q1_hardware_wifi_signal()}
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                  {[
+                    `${q1Status.wifiRssiDbm} dBm`,
+                    q1Status.wifiChannel ? `ch ${q1Status.wifiChannel}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              </div>
+            )}
+            {q1Status && (q1Status.audioInputRateHz ?? 0) > 0 && (
+              <div className="rounded-md border border-slate-800/15 bg-white px-3 py-2.5 dark:border-slate-300/15 dark:bg-slate-900">
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  {m.q1_hardware_audio_clock()}
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                  {((q1Status.audioInputRateHz ?? 48000) / 1000).toFixed(1)} kHz (
+                  {q1Status.audioResampling
+                    ? m.q1_hardware_audio_resampled()
+                    : m.q1_hardware_audio_native()}
+                  )
+                </div>
+              </div>
+            )}
             {q1Status && (q1Status.usbState || q1Status.usbOtgMode || q1Status.usbSpeed) && (
               <div className="rounded-md border border-slate-800/15 bg-white px-3 py-2.5 dark:border-slate-300/15 dark:bg-slate-900">
                 <div className="text-xs text-slate-600 dark:text-slate-400">
@@ -276,7 +384,9 @@ export default function SettingsHardwareRoute() {
               </div>
             )}
             {q1Status &&
-              (q1Status.bridgeFwVer || q1Status.dpHpdIn !== undefined || q1Status.pdPower !== undefined) && (
+              (q1Status.bridgeFwVer ||
+                q1Status.dpHpdIn !== undefined ||
+                q1Status.pdPower !== undefined) && (
                 <div className="rounded-md border border-slate-800/15 bg-white px-3 py-2.5 dark:border-slate-300/15 dark:bg-slate-900">
                   <div className="text-xs text-slate-600 dark:text-slate-400">
                     {m.q1_hardware_dp_hpd()} / {m.q1_hardware_bridge_fw()}
@@ -297,6 +407,23 @@ export default function SettingsHardwareRoute() {
                 </div>
               )}
           </div>
+          <SettingsItem
+            title={m.q1_hardware_led_mode_title()}
+            description={m.q1_hardware_led_mode_description()}
+          >
+            <SelectMenuBasic
+              size="SM"
+              label=""
+              value={ledMode}
+              disabled={ledModeSaving}
+              options={[
+                { value: "normal", label: m.q1_hardware_led_mode_normal() },
+                { value: "status-only", label: m.q1_hardware_led_mode_status_only() },
+                { value: "off", label: m.q1_hardware_led_mode_off() },
+              ]}
+              onChange={e => handleLedModeChange(e.target.value)}
+            />
+          </SettingsItem>
           <div className="flex items-center justify-between gap-x-4">
             <SettingsItem
               title={m.q1_hardware_dp_reset_title()}
@@ -308,9 +435,7 @@ export default function SettingsHardwareRoute() {
                 theme="light"
                 disabled={resettingBridge}
                 text={
-                  resettingBridge
-                    ? m.q1_hardware_dp_resetting()
-                    : m.q1_hardware_dp_reset_button()
+                  resettingBridge ? m.q1_hardware_dp_resetting() : m.q1_hardware_dp_reset_button()
                 }
                 onClick={handleResetDisplayPortBridge}
               />

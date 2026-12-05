@@ -214,8 +214,11 @@ func setupRouter() *gin.Engine {
 		protected.PUT("/auth/password-local", handleUpdatePassword)
 		protected.DELETE("/auth/local-password", handleDeletePassword)
 		protected.POST("/storage/upload", handleUploadHttp)
+		protected.GET("/device/config/export", handleConfigExport)
+		protected.POST("/device/config/import", handleConfigImport)
 		if isQ1Pro() {
 			protected.POST("/device/tailscale-addon", handleQ1TailscaleInstall)
+			protected.GET("/device/hardware", handleQ1HardwareStatusHTTP)
 		}
 
 		protected.POST("/device/send-wol/:mac-addr", handleSendWOLMagicPacket)
@@ -1079,9 +1082,24 @@ func handleDiagnosticsDownload(c *gin.Context) {
 		redactedConfig.LocalAuthToken = ""
 		redactedConfig.HashedPassword = ""
 		redactedConfig.GoogleIdentity = ""
+		if redactedConfig.MqttConfig != nil {
+			mqttCopy := *redactedConfig.MqttConfig
+			mqttCopy.Password = ""
+			redactedConfig.MqttConfig = &mqttCopy
+		}
 		if configData, err := json.MarshalIndent(redactedConfig, "", "  "); err == nil {
 			if err := addBytesToZip(zw, "config.json", configData); err != nil {
 				logger.Warn().Err(err).Msg("failed to add config to zip")
+			}
+		}
+
+		// 5. Q1 Pro live hardware telemetry snapshot
+		if isQ1Pro() {
+			hw := readQ1HardwareStatus(q1SysRoot, q1ProcRoot)
+			if hwData, err := json.MarshalIndent(hw, "", "  "); err == nil {
+				if err := addBytesToZip(zw, "q1-hardware.json", hwData); err != nil {
+					logger.Warn().Err(err).Msg("failed to add Q1 hardware telemetry to zip")
+				}
 			}
 		}
 

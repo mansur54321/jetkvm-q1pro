@@ -126,6 +126,7 @@ type Config struct {
 	MqttConfig           *MQTTConfig          `json:"mqtt_config"`
 	AudioEnabled         bool                 `json:"audio_enabled"`
 	OSServices           *OSServicesConfig    `json:"os_services"`
+	Q1LedMode            string               `json:"q1_led_mode,omitempty"`
 }
 
 // GetUpdateAPIURL returns the update API URL
@@ -225,6 +226,7 @@ func getDefaultConfig() Config {
 	if isQ1Pro() {
 		cfg.UsbDevices.Audio = false
 		cfg.AutoUpdateEnabled = false
+		cfg.Q1LedMode = "normal"
 		cfg.NetworkConfig.DHCPClient.SetValid("jetdhcpc")
 		cfg.NetworkConfig.TimeSyncMode.SetValid("ntp_only")
 		cfg.NetworkConfig.TimeSyncOrdering = []string{"ntp_dhcp"}

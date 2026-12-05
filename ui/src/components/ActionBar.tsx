@@ -2,14 +2,21 @@ import { Fragment, useCallback, useEffect, useRef } from "react";
 import { MdOutlineContentPasteGo } from "react-icons/md";
 import {
   LuCable,
+  LuCamera,
+  LuCopy,
+  LuDownload,
   LuExternalLink,
   LuHardDrive,
   LuMaximize,
+  LuRefreshCw,
   LuScanText,
   LuSettings,
   LuSignal,
   LuTerminal,
+  LuVolume2,
+  LuVolumeX,
   LuX,
+  LuZap,
 } from "react-icons/lu";
 import { FaKeyboard } from "react-icons/fa6";
 import { Popover, PopoverButton, PopoverPanel } from "@headlessui/react";
@@ -35,15 +42,22 @@ import WakeOnLanModal from "@components/popovers/WakeOnLan/Index";
 import MountPopopover from "@components/popovers/MountPopover";
 import ExtensionPopover from "@components/popovers/ExtensionPopover";
 import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
+import useKeyboard from "@hooks/useKeyboard";
+import notifications from "@/notifications";
 import { m } from "@localizations/messages.js";
 
 export default function Actionbar({
   requestFullscreen,
+  captureScreenshot,
+  audioEnabled = false,
 }: {
   requestFullscreen: () => Promise<void>;
+  captureScreenshot?: (mode: "copy" | "download") => Promise<void>;
+  audioEnabled?: boolean;
 }) {
   const { navigateTo } = useDeviceUiNavigation();
   const { isVirtualKeyboardEnabled, setVirtualKeyboardEnabled } = useHidStore();
+  const { executeMacro } = useKeyboard();
   const {
     setDisableVideoFocusTrap,
     terminalType,
@@ -67,7 +81,8 @@ export default function Actionbar({
   }, [pendingPasteText]);
   const { remoteVirtualMediaState } = useMountMediaStore();
   const { width: videoWidth, height: videoHeight } = useVideoStore();
-  const { developerMode } = useSettingsStore();
+  const { developerMode, audioMuted, setAudioMuted, audioVolume, setAudioVolume } =
+    useSettingsStore();
   const shell = useCapability("shell");
   const kvmTerminal = developerMode && shell;
   const extensions = useCapability("extensions");
@@ -123,6 +138,76 @@ export default function Actionbar({
   ];
   const toggleTerminal = (type: AvailableTerminalTypes) =>
     setTerminalType(terminalType === type ? "none" : type);
+
+  const sendQuickShortcut = useCallback(
+    (keysList: string[], modifiersList: string[]) => {
+      void executeMacro([{ keys: keysList, modifiers: modifiersList, delay: 60 }]);
+    },
+    [executeMacro],
+  );
+
+  const quickShortcutItems = [
+    {
+      label: m.action_bar_shortcuts_ctrl_alt_del(),
+      onClick: () => sendQuickShortcut(["Delete"], ["ControlLeft", "AltLeft"]),
+    },
+    {
+      label: m.action_bar_shortcuts_alt_tab(),
+      onClick: () => sendQuickShortcut(["Tab"], ["AltLeft"]),
+    },
+    {
+      label: m.action_bar_shortcuts_alt_f4(),
+      onClick: () => sendQuickShortcut(["F4"], ["AltLeft"]),
+    },
+    {
+      label: m.action_bar_shortcuts_meta(),
+      onClick: () => sendQuickShortcut([], ["MetaLeft"]),
+    },
+    {
+      label: m.action_bar_shortcuts_spotlight(),
+      onClick: () => sendQuickShortcut(["Space"], ["MetaLeft"]),
+    },
+    {
+      label: m.action_bar_shortcuts_ipad_home(),
+      onClick: () => sendQuickShortcut(["KeyH"], ["MetaLeft"]),
+    },
+    {
+      label: m.action_bar_shortcuts_print_screen(),
+      onClick: () => sendQuickShortcut(["PrintScreen"], []),
+    },
+    {
+      label: m.action_bar_shortcuts_wake_host(),
+      icon: LuZap,
+      onClick: () => {
+        send("wakeHost", {}, (resp: JsonRpcResponse) => {
+          if ("error" in resp) {
+            notifications.error(String(resp.error.data || resp.error.message || m.unknown_error()));
+            return;
+          }
+          notifications.success(m.action_bar_wake_sent());
+        });
+      },
+    },
+    {
+      label: m.action_bar_shortcuts_release_keys(),
+      onClick: () => {
+        send("releaseAllHidInput", {}, (resp: JsonRpcResponse) => {
+          if ("error" in resp) return;
+          notifications.success(m.action_bar_keys_released());
+        });
+      },
+    },
+    {
+      label: m.action_bar_shortcuts_refresh_video(),
+      icon: LuRefreshCw,
+      onClick: () => {
+        send("requestVideoKeyframe", {}, (resp: JsonRpcResponse) => {
+          if ("error" in resp) return;
+          notifications.success(m.action_bar_video_refreshed());
+        });
+      },
+    },
+  ];
 
   return (
     <Container className="border-b border-b-slate-800/20 bg-white dark:border-b-slate-300/20 dark:bg-slate-900">
@@ -292,14 +377,96 @@ export default function Actionbar({
             </Popover>
           </div>
           <div className="hidden lg:block">
-            <Button
-              size="XS"
-              theme="light"
-              text={m.action_bar_virtual_keyboard()}
-              LeadingIcon={FaKeyboard}
-              onClick={() => setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled)}
-            />
+            <SplitButtonGroup>
+              <SplitButtonPrimary
+                icon={FaKeyboard}
+                label={m.action_bar_virtual_keyboard()}
+                onClick={() => setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled)}
+              />
+              <SplitButtonCaret menuItems={quickShortcutItems} />
+            </SplitButtonGroup>
           </div>
+          {captureScreenshot && (
+            <div className="hidden sm:block">
+              <SplitButtonGroup>
+                <SplitButtonPrimary
+                  icon={LuCamera}
+                  label={m.action_bar_screenshot()}
+                  disabled={videoWidth === 0 || videoHeight === 0}
+                  onClick={() => void captureScreenshot("copy")}
+                />
+                <SplitButtonCaret
+                  menuItems={[
+                    {
+                      label: m.action_bar_screenshot_copy(),
+                      icon: LuCopy,
+                      disabled: videoWidth === 0 || videoHeight === 0,
+                      onClick: () => void captureScreenshot("copy"),
+                    },
+                    {
+                      label: m.action_bar_screenshot_download(),
+                      icon: LuDownload,
+                      disabled: videoWidth === 0 || videoHeight === 0,
+                      onClick: () => void captureScreenshot("download"),
+                    },
+                  ]}
+                />
+              </SplitButtonGroup>
+            </div>
+          )}
+          {audioEnabled && (
+            <Popover>
+              <SplitButtonGroup>
+                <SplitButtonPrimary
+                  icon={audioMuted || audioVolume === 0 ? LuVolumeX : LuVolume2}
+                  label={`${audioMuted ? 0 : Math.round(audioVolume * 100)}%`}
+                  title={audioMuted ? m.action_bar_audio_unmute() : m.action_bar_audio_mute()}
+                  onClick={() => setAudioMuted(!audioMuted)}
+                />
+                <PopoverButton
+                  type="button"
+                  aria-label={m.action_bar_audio_volume()}
+                  onClick={() => setDisableVideoFocusTrap(true)}
+                  className={cx(
+                    "inline-flex h-[28px] cursor-pointer items-center rounded-r-sm border border-l-slate-800/15 bg-white px-1.5 text-xs text-black shadow-xs transition-all duration-200",
+                    "border-slate-800/30 hover:bg-blue-50/80 dark:border-slate-300/20 dark:border-l-slate-300/10 dark:bg-slate-800 dark:text-white dark:hover:bg-slate-700",
+                  )}
+                >
+                  ▾
+                </PopoverButton>
+              </SplitButtonGroup>
+              <PopoverPanel
+                anchor="bottom start"
+                transition
+                className="z-20 mt-1 w-48 rounded-md border border-slate-800/20 bg-white p-3 shadow-md transition duration-200 ease-out data-closed:opacity-0 dark:border-slate-300/20 dark:bg-slate-800"
+              >
+                {({ open }) => {
+                  checkIfStateChanged(open);
+                  return (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs font-medium text-slate-800 dark:text-slate-200">
+                        <span>{m.action_bar_audio_volume()}</span>
+                        <span>{audioMuted ? 0 : Math.round(audioVolume * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={audioMuted ? 0 : Math.round(audioVolume * 100)}
+                        onChange={e => {
+                          const v = Number(e.target.value) / 100;
+                          setAudioVolume(v);
+                          if (v > 0 && audioMuted) setAudioMuted(false);
+                          if (v === 0 && !audioMuted) setAudioMuted(true);
+                        }}
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                  );
+                }}
+              </PopoverPanel>
+            </Popover>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
@@ -333,13 +500,14 @@ export default function Actionbar({
           )}
 
           <div className="block lg:hidden">
-            <Button
-              size="XS"
-              theme="light"
-              text={m.action_bar_virtual_keyboard()}
-              LeadingIcon={FaKeyboard}
-              onClick={() => setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled)}
-            />
+            <SplitButtonGroup>
+              <SplitButtonPrimary
+                icon={FaKeyboard}
+                label={m.action_bar_virtual_keyboard()}
+                onClick={() => setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled)}
+              />
+              <SplitButtonCaret menuItems={quickShortcutItems} />
+            </SplitButtonGroup>
           </div>
           <div className="hidden md:block">
             <Button

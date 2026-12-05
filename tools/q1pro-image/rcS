@@ -59,7 +59,16 @@ fi
 ip link set eth0 up || echo "Ethernet interface unavailable." >&2
 # Give WebRTC / WireGuard UDP bursts headroom without reserving idle RAM.
 for p in /proc/sys/net/core/rmem_max /proc/sys/net/core/wmem_max; do
-    if [ -w "$p" ]; then echo 1048576 >"$p" || true; fi
+    if [ -w "$p" ]; then echo 2097152 >"$p" || true; fi
+done
+for p in /proc/sys/net/core/rmem_default /proc/sys/net/core/wmem_default; do
+    if [ -w "$p" ]; then echo 524288 >"$p" || true; fi
+done
+if [ -w /proc/sys/net/core/netdev_max_backlog ]; then
+    echo 2000 >/proc/sys/net/core/netdev_max_backlog || true
+fi
+for p in /proc/sys/net/ipv4/udp_rmem_min /proc/sys/net/ipv4/udp_wmem_min; do
+    if [ -w "$p" ]; then echo 16384 >"$p" || true; fi
 done
 # Keep the RV1106 USB2 OTG PHY locked in peripheral mode so dual-role USB-C
 # phones (Android/iOS) never confuse it into USB Host mode.

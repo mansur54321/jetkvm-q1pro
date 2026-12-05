@@ -447,6 +447,15 @@ func (c *ALSACapture) encodeOpus() ([]byte, error) {
 	return c.opus[:n], nil
 }
 
+// InputSampleRate returns the measured HDMI/I2S input sample rate in Hz and
+// whether the resampler is actively converting it to CaptureSampleRate (48 kHz).
+func (c *ALSACapture) InputSampleRate() (rateHz int, resampling bool) {
+	if c == nil || c.resampler == nil {
+		return CaptureSampleRate, false
+	}
+	return int(c.resampler.activeRate + 0.5), !c.resampler.bypass
+}
+
 func (c *ALSACapture) Close() error {
 	if c.opusEncoder != nil {
 		c.opusEncoder.Close()

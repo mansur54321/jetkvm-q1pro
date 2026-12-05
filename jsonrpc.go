@@ -522,6 +522,22 @@ func rpcSetVideoStreamPaused(session *Session, paused bool) error {
 	return nil
 }
 
+func rpcRequestVideoKeyframe() error {
+	if osServicesOwnsVideo() {
+		osServicesKeyframeRequest()
+		return nil
+	}
+	if nativeInstance == nil {
+		return errors.New("video subsystem is not initialized")
+	}
+	return nativeInstance.VideoRequestKeyframe()
+}
+
+func rpcReleaseAllHidInput() error {
+	releaseHeldInput()
+	return nil
+}
+
 func rpcGetDevModeState() (DevModeState, error) {
 	devModeEnabled := false
 	if _, err := os.Stat(devModeFile); err != nil {
@@ -1671,6 +1687,10 @@ var rpcHandlers = map[string]RPCHandler{
 	"setQ1WireGuard":             {Func: rpcSetQ1WireGuard, Params: []string{"settings"}},
 	"getQ1HardwareStatus":        {Func: rpcGetQ1HardwareStatus},
 	"resetQ1DisplayPortBridge":   {Func: rpcResetQ1DisplayPortBridge},
+	"getQ1LedMode":               {Func: rpcGetQ1LedMode},
+	"setQ1LedMode":               {Func: rpcSetQ1LedMode, Params: []string{"mode"}},
+	"requestVideoKeyframe":       {Func: rpcRequestVideoKeyframe},
+	"releaseAllHidInput":         {Func: rpcReleaseAllHidInput},
 	"beginQ1TailscaleLogin":      {Func: rpcBeginQ1TailscaleLogin},
 	"setQ1TailscaleEnabled":      {Func: rpcSetQ1TailscaleEnabled, Params: []string{"enabled"}},
 	"getTailscaleStatus":         {Func: rpcGetTailscaleStatus},

@@ -6,5 +6,6 @@ if [ ! -f /run/jetkvm-ready ]; then
     exit 1
 fi
 export JETKVM_HEADLESS=1
-export GOMEMLIMIT=96MiB
+export GOGC=60
+export GOMEMLIMIT=80MiB
 exec /usr/bin/jetkvm_app

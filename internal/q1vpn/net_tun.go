@@ -102,6 +102,15 @@ func (t *batchedNetTUN) Events() <-chan tun.Event {
 func (t *batchedNetTUN) MTU() (int, error) { return t.mtu, nil }
 func (t *batchedNetTUN) BatchSize() int    { return batchedNetTUNBatchSize }
 
+func readBufferView(v *buffer.View, dst []byte) (int, error) {
+	n, err := v.Read(dst)
+	v.Release()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (t *batchedNetTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(bufs) == 0 {
 		return 0, nil
@@ -113,16 +122,7 @@ func (t *batchedNetTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 	case view = <-t.incomingPacket:
 	}
 
-	readView := func(v *buffer.View, dst []byte) (int, error) {
-		defer v.Release()
-		n, err := v.Read(dst)
-		if err != nil {
-			return 0, err
-		}
-		return n, nil
-	}
-
-	n, err := readView(view, bufs[0][offset:])
+	n, err := readBufferView(view, bufs[0][offset:])
 	if err != nil {
 		return 0, err
 	}
@@ -132,7 +132,7 @@ func (t *batchedNetTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 	for count < len(bufs) {
 		select {
 		case v := <-t.incomingPacket:
-			m, err := readView(v, bufs[count][offset:])
+			m, err := readBufferView(v, bufs[count][offset:])
 			if err != nil {
 				return count, nil
 			}
@@ -174,10 +174,23 @@ func (t *batchedNetTUN) WriteNotify() {
 		view := pkt.ToView()
 		pkt.DecRef()
 		select {
-		case t.incomingPacket <- view:
 		case <-t.closed:
 			view.Release()
 			return
+		case t.incomingPacket <- view:
+		default:
+			// Never block gVisor's link endpoint under sustained WAN congestion:
+			// evict one stale queued packet to keep latency bounded.
+			select {
+			case old := <-t.incomingPacket:
+				old.Release()
+			default:
+			}
+			select {
+			case t.incomingPacket <- view:
+			default:
+				view.Release()
+			}
 		}
 	}
 }

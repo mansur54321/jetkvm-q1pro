@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jetkvm/kvm/internal/audio"
@@ -17,11 +18,17 @@ import (
 )
 
 var (
-	audioCancel  context.CancelFunc
-	audioStopped chan struct{}
-	audioTrack   *webrtc.TrackLocalStaticSample
-	audioMu      sync.Mutex
+	audioCancel       context.CancelFunc
+	audioStopped      chan struct{}
+	audioTrack        *webrtc.TrackLocalStaticSample
+	audioMu           sync.Mutex
+	audioInputRateHz  atomic.Int32
+	audioResamplingOn atomic.Bool
 )
+
+func getAudioInputRateTelemetry() (rateHz int, resampling bool) {
+	return int(audioInputRateHz.Load()), audioResamplingOn.Load()
+}
 
 func startAudio(track *webrtc.TrackLocalStaticSample) {
 	audioMu.Lock()
@@ -89,7 +96,11 @@ func runAudioCapture(ctx context.Context, track *webrtc.TrackLocalStaticSample, 
 	defer func() { capture.Close() }()
 
 	audioLogger.Info().Str("codec", codec.String()).Msg("audio capture started")
-	defer audioLogger.Info().Msg("audio capture stopped")
+	defer func() {
+		audioInputRateHz.Store(0)
+		audioResamplingOn.Store(false)
+		audioLogger.Info().Msg("audio capture stopped")
+	}()
 
 	sample := media.Sample{Duration: 20 * time.Millisecond}
 	lastPacket := time.Now()
@@ -141,6 +152,10 @@ func runAudioCapture(ctx context.Context, track *webrtc.TrackLocalStaticSample, 
 		}
 
 		consecutiveErrors = 0
+		if rateHz, resampling := capture.InputSampleRate(); rateHz > 0 {
+			audioInputRateHz.Store(int32(rateHz))
+			audioResamplingOn.Store(resampling)
+		}
 		if len(payload) == 0 {
 			continue
 		}
