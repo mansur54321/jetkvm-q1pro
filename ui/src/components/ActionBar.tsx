@@ -101,23 +101,37 @@ export default function Actionbar({
     });
   }, [send, setUsbSerialConsoleEnabled]);
 
-  // This is the only way to get a reliable state change for the popover
-  // at time of writing this there is no mount, or unmount event for the popover
-  const isOpen = useRef<boolean>(false);
+  // Track each Popover independently so switching directly between popovers
+  // never leaves disableVideoFocusTrap stuck true or clears it prematurely.
+  const openPopovers = useRef<Set<string>>(new Set());
   const checkIfStateChanged = useCallback(
-    (open: boolean) => {
-      if (open !== isOpen.current) {
-        isOpen.current = open;
-        if (!open) {
+    (id: string, open: boolean) => {
+      const had = openPopovers.current.has(id);
+      if (open === had) return;
+      if (open) {
+        openPopovers.current.add(id);
+      } else {
+        openPopovers.current.delete(id);
+        if (openPopovers.current.size === 0) {
           setTimeout(() => {
-            setDisableVideoFocusTrap(false);
-            console.debug("Popover is closing. Returning focus trap to video");
+            if (openPopovers.current.size === 0) {
+              setDisableVideoFocusTrap(false);
+              console.debug("Popover is closing. Returning focus trap to video");
+            }
           }, 0);
         }
       }
     },
     [setDisableVideoFocusTrap],
   );
+
+  const blurActiveActionButton = useCallback(() => {
+    setTimeout(() => {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+    }, 0);
+  }, []);
 
   // The terminals this session can open, first one on the button, the rest
   // in its menu.
@@ -272,7 +286,7 @@ export default function Actionbar({
               )}
             >
               {({ open }) => {
-                checkIfStateChanged(open);
+                checkIfStateChanged("paste", open);
                 return (
                   <div className="mx-auto w-full max-w-xl">
                     <PasteModal />
@@ -314,7 +328,7 @@ export default function Actionbar({
                 )}
               >
                 {({ open }) => {
-                  checkIfStateChanged(open);
+                  checkIfStateChanged("mount", open);
                   return (
                     <div className="mx-auto w-full max-w-xl">
                       <MountPopopover />
@@ -366,7 +380,7 @@ export default function Actionbar({
                 )}
               >
                 {({ open }) => {
-                  checkIfStateChanged(open);
+                  checkIfStateChanged("wol", open);
                   return (
                     <div className="mx-auto w-full max-w-xl">
                       <WakeOnLanModal />
@@ -381,7 +395,10 @@ export default function Actionbar({
               <SplitButtonPrimary
                 icon={FaKeyboard}
                 label={m.action_bar_virtual_keyboard()}
-                onClick={() => setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled)}
+                onClick={() => {
+                  setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled);
+                  blurActiveActionButton();
+                }}
               />
               <SplitButtonCaret menuItems={quickShortcutItems} />
             </SplitButtonGroup>
@@ -393,7 +410,10 @@ export default function Actionbar({
                   icon={LuCamera}
                   label={m.action_bar_screenshot()}
                   disabled={videoWidth === 0 || videoHeight === 0}
-                  onClick={() => void captureScreenshot("copy")}
+                  onClick={() => {
+                    void captureScreenshot("copy");
+                    blurActiveActionButton();
+                  }}
                 />
                 <SplitButtonCaret
                   menuItems={[
@@ -421,7 +441,10 @@ export default function Actionbar({
                   icon={audioMuted || audioVolume === 0 ? LuVolumeX : LuVolume2}
                   label={`${audioMuted ? 0 : Math.round(audioVolume * 100)}%`}
                   title={audioMuted ? m.action_bar_audio_unmute() : m.action_bar_audio_mute()}
-                  onClick={() => setAudioMuted(!audioMuted)}
+                  onClick={() => {
+                    setAudioMuted(!audioMuted);
+                    blurActiveActionButton();
+                  }}
                 />
                 <PopoverButton
                   type="button"
@@ -441,7 +464,7 @@ export default function Actionbar({
                 className="z-20 mt-1 w-48 rounded-md border border-slate-800/20 bg-white p-3 shadow-md transition duration-200 ease-out data-closed:opacity-0 dark:border-slate-300/20 dark:bg-slate-800"
               >
                 {({ open }) => {
-                  checkIfStateChanged(open);
+                  checkIfStateChanged("audio", open);
                   return (
                     <div className="space-y-2">
                       <div className="flex items-center justify-between text-xs font-medium text-slate-800 dark:text-slate-200">
@@ -492,7 +515,7 @@ export default function Actionbar({
                 )}
               >
                 {({ open }) => {
-                  checkIfStateChanged(open);
+                  checkIfStateChanged("extension", open);
                   return <ExtensionPopover />;
                 }}
               </PopoverPanel>
@@ -504,7 +527,10 @@ export default function Actionbar({
               <SplitButtonPrimary
                 icon={FaKeyboard}
                 label={m.action_bar_virtual_keyboard()}
-                onClick={() => setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled)}
+                onClick={() => {
+                  setVirtualKeyboardEnabled(!isVirtualKeyboardEnabled);
+                  blurActiveActionButton();
+                }}
               />
               <SplitButtonCaret menuItems={quickShortcutItems} />
             </SplitButtonGroup>

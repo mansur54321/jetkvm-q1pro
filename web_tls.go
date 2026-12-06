@@ -7,13 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/jetkvm/kvm/internal/sync"
 	"github.com/jetkvm/kvm/internal/websecure"
 )
 
+var (
+	tlsStorePath         = "/userdata/jetkvm/tls"
+	tlsSupervisorRunning atomic.Bool
+)
+
 const (
-	tlsStorePath                     = "/userdata/jetkvm/tls"
 	webSecureSelfSignedDefaultDomain = "jetkvm.local"
 	webSecureSelfSignedCAName        = "JetKVM Self-Signed CA"
 	webSecureSelfSignedOrganization  = "JetKVM"
@@ -232,7 +237,52 @@ func startWebSecureServer() {
 	startTLS <- struct{}{}
 }
 
+func hasInstalledCustomTLSCertificate() bool {
+	if certStore != nil {
+		return certStore.GetCertificate(webSecureCustomCertificateName) != nil
+	}
+	store := websecure.NewCertStore(tlsStorePath, websecureLogger)
+	store.LoadCertificates()
+	return store.GetCertificate(webSecureCustomCertificateName) != nil
+}
+
+// applyImportedTLSMode restores a backed-up TLS mode safely without requiring
+// private keys in the portable backup JSON. For "custom" mode, it verifies that
+// the custom certificate is already installed on this device; otherwise it
+// leaves TLS disabled and returns a human-readable warning.
+func applyImportedTLSMode(mode string) (warning string) {
+	prevMode := config.TLSMode
+	switch mode {
+	case "", "disabled":
+		config.TLSMode = ""
+	case "self-signed":
+		config.TLSMode = "self-signed"
+	case "custom", "user-defined":
+		if !hasInstalledCustomTLSCertificate() {
+			config.TLSMode = ""
+			warning = "custom TLS certificate is not installed on this device; TLS was disabled until you upload a certificate"
+		} else {
+			config.TLSMode = "custom"
+		}
+	default:
+		return ""
+	}
+
+	if !tlsSupervisorRunning.Load() || prevMode == config.TLSMode {
+		return warning
+	}
+	if config.TLSMode == "" {
+		stopWebSecureServer()
+	} else if prevMode == "" {
+		startWebSecureServer()
+	}
+	syncQ1WireGuardTLS()
+	restartMdns()
+	return warning
+}
+
 func RunWebSecureServer() {
+	tlsSupervisorRunning.Store(true)
 	for range startTLS {
 		websecureLogger.Info().Msg("Starting websecure server, as we have received a start signal")
 		if certStore == nil {

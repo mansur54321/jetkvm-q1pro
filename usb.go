@@ -268,6 +268,13 @@ func attemptUSBRecovery(state string) string {
 
 	if udcBound && gadgetAttached {
 		hostPresent, hostKnown := gadget.IsUsbHostPresent()
+		// On Q1 Pro, after a soft reboot while a USB-C/DisplayPort host (such as
+		// iPadOS) stays plugged in, extcon may report SDP=0/CDP=0 until D+ pull-up
+		// is cycled once. Treat active DisplayPort HPD as a host presence signal.
+		if !hostPresent && isQ1DPHostAttached() {
+			hostPresent = true
+			hostKnown = true
+		}
 		hostOK := hostKnown && hostPresent
 
 		usbStateLock.Lock()

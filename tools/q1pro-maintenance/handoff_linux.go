@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -217,13 +219,68 @@ mount -t ubifs ubi0:rootfs_data /mnt/data`
 	return bindRO(handoffDir+"/rcS.ram", handoffRoot+"/etc/rcS")
 }
 
+func readMemAvailableBytes(procMeminfoPath string) (uint64, error) {
+	f, err := os.Open(procMeminfoPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[0] == "MemAvailable:" {
+			kib, err := strconv.ParseUint(fields[1], 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			return kib * 1024, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, errors.New("MemAvailable not found in meminfo")
+}
+
+// checkHandoffMemoryHeadroom ensures the low-RAM RV1106 board has enough free
+// /run tmpfs space and available RAM to stage root.img + maintenance binary
+// before committing any staging files or modifying inittab.
+func checkHandoffMemoryHeadroom(runPath, procMeminfoPath string, neededFileBytes uint64) error {
+	const (
+		minTmpfsMargin = 4 << 20  // 4 MiB spare in /run tmpfs
+		minRAMMargin   = 20 << 20 // 20 MiB spare system RAM after staging
+	)
+	var fs unix.Statfs_t
+	if err := unix.Statfs(runPath, &fs); err != nil {
+		return fmt.Errorf("statfs %s: %w", runPath, err)
+	}
+	if fs.Bsize > 0 {
+		availTmpfs := fs.Bavail * uint64(fs.Bsize)
+		needTmpfs := neededFileBytes + minTmpfsMargin
+		if availTmpfs < needTmpfs {
+			return fmt.Errorf("insufficient free tmpfs space in %s: %d MiB available, need at least %d MiB",
+				runPath, availTmpfs>>20, (needTmpfs+(1<<20)-1)>>20)
+		}
+	}
+	memAvail, err := readMemAvailableBytes(procMeminfoPath)
+	if err != nil {
+		return err
+	}
+	needRAM := neededFileBytes + minRAMMargin
+	if memAvail < needRAM {
+		return fmt.Errorf("insufficient available RAM for safe handoff: %d MiB available, need at least %d MiB",
+			memAvail>>20, (needRAM+(1<<20)-1)>>20)
+	}
+	return nil
+}
+
 func prefixMatches(t *volumeTarget, b *verifiedBundle) error {
 	f, e := t.open(os.O_RDONLY)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
-	d, e := volumeHash(f, int64(len(b.image)))
+	d, e := volumeHash(f, b.imageSize)
 	if e != nil {
 		return e
 	}
@@ -263,7 +320,18 @@ func prepareHandoff(t *volumeTarget, update, previous, key string) (err error) {
 			return err
 		}
 	}
-	old, err := verifyBundle(handoffDir+"/previous", handoffDir+"/key")
+	oldInfo, err := os.Stat(handoffDir + "/previous")
+	if err != nil {
+		return err
+	}
+	exeInfo, err := os.Stat("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	if err = checkHandoffMemoryHeadroom("/run", "/proc/meminfo", uint64(oldInfo.Size()+exeInfo.Size())); err != nil {
+		return err
+	}
+	old, err := verifyBundleToFile(handoffDir+"/previous", handoffDir+"/key", handoffDir+"/root.img", 0400)
 	if err != nil {
 		return err
 	}
@@ -271,16 +339,11 @@ func prepareHandoff(t *volumeTarget, update, previous, key string) (err error) {
 		return err
 	}
 	plan := handoffPlan{Current: hex.EncodeToString(old.digest[:])}
-	if err = marker(handoffDir+"/root.img", old.image, 0400); err != nil {
-		return err
-	}
-	old = nil
 	next, err := verifyBundle(handoffDir+"/update", handoffDir+"/key")
 	if err != nil {
 		return err
 	}
 	plan.Next = hex.EncodeToString(next.digest[:])
-	next = nil
 	if plan.Next == plan.Current {
 		return errors.New("the requested software is already installed")
 	}

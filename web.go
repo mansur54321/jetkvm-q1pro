@@ -735,6 +735,10 @@ func RunWebServer() {
 // timing=<action>: "start" starts an empty log first, "stop" stops the log
 // first, and each other action only reads.
 func handleWebRTCStats(c *gin.Context) {
+	if !isTerminalAccessAllowed() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Developer mode must be enabled"})
+		return
+	}
 	action, ok := c.GetQuery("timing")
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "the timing query is required"})

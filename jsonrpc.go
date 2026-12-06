@@ -19,6 +19,8 @@ import (
 
 	"github.com/jetkvm/kvm/internal/hidrpc"
 	"github.com/jetkvm/kvm/internal/logging"
+	"github.com/jetkvm/kvm/internal/native"
+	"github.com/jetkvm/kvm/internal/supervisor"
 	"github.com/jetkvm/kvm/internal/usbgadget"
 	"github.com/jetkvm/kvm/internal/utils"
 )
@@ -100,6 +102,37 @@ func writeJSONRPCEvent(event string, params any, session *Session) {
 	}
 }
 
+func shouldRedactRPCLogPayload(method string, handler RPCHandler) bool {
+	if handler.Input {
+		return true
+	}
+	switch method {
+	case "saveWifiNetwork",
+		"importQ1WireGuard",
+		"setQ1WireGuard",
+		"setTLSState",
+		"getTLSState",
+		"setMqttConfig",
+		"getMqttConfig",
+		"setSSHKeyState",
+		"getSSHKeyState",
+		"setKeyboardMacros",
+		"getKeyboardMacros",
+		"executeKeyboardMacro",
+		"sendCustomCommand",
+		"setLocalAuthMode",
+		"getKeysDownState":
+		return true
+	}
+	lower := strings.ToLower(method)
+	return strings.Contains(lower, "keyboard") ||
+		strings.Contains(lower, "keypress") ||
+		strings.Contains(lower, "mouse") ||
+		strings.Contains(lower, "touch") ||
+		strings.Contains(lower, "wheel") ||
+		strings.Contains(lower, "password")
+}
+
 func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 	var request JSONRPCRequest
 	err := json.Unmarshal(message.Data, &request)
@@ -121,8 +154,11 @@ func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 		return
 	}
 
+	handler, ok := rpcHandlers[request.Method]
+	redactPayload := shouldRedactRPCLogPayload(request.Method, handler)
+
 	requestLog := jsonRpcLogger.With().Str("method", request.Method).Interface("id", request.ID)
-	if request.Method != "saveWifiNetwork" && request.Method != "importQ1WireGuard" {
+	if !redactPayload {
 		requestLog = requestLog.Interface("params", request.Params)
 	}
 	scopedLogger := requestLog.Logger()
@@ -130,7 +166,6 @@ func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 	scopedLogger.Trace().Msg("Received RPC request")
 	t := time.Now()
 
-	handler, ok := rpcHandlers[request.Method]
 	if ok && rpcCountsAsLocalAuthActivity(request.Method) {
 		session.recordLocalAuthActivity()
 	}
@@ -176,7 +211,11 @@ func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 		return
 	}
 
-	scopedLogger.Trace().Dur("duration", time.Since(t)).Interface("result", result).Msg("RPC handler returned")
+	if redactPayload {
+		scopedLogger.Trace().Dur("duration", time.Since(t)).Msg("RPC handler returned")
+	} else {
+		scopedLogger.Trace().Dur("duration", time.Since(t)).Interface("result", result).Msg("RPC handler returned")
+	}
 
 	response := JSONRPCResponse{
 		JSONRPC: "2.0",
@@ -431,10 +470,15 @@ func rpcSetAudioConfig(params AudioConfig) error {
 	return nil
 }
 
-const (
-	devModeFile = "/userdata/jetkvm/devmode.enable"
-	sshKeyDir   = "/userdata/dropbear/.ssh"
-	sshKeyFile  = "/userdata/dropbear/.ssh/authorized_keys"
+var (
+	devModeFile     = "/userdata/jetkvm/devmode.enable"
+	dropbearDir     = "/userdata/dropbear"
+	sshKeyDir       = "/userdata/dropbear/.ssh"
+	sshKeyFile      = "/userdata/dropbear/.ssh/authorized_keys"
+	q1WifiConfPath  = "/userdata/jetkvm/wifi.conf"
+	q1WireGuardPath = "/userdata/jetkvm/wireguard.json"
+	q1TailscaleDir  = "/userdata/jetkvm/tailscale"
+	q1BleHandoffDir = "/userdata/jetkvm/ble-wifi-handoff"
 )
 
 type DevModeState struct {
@@ -891,21 +935,99 @@ func resetConfig() error {
 	return nil
 }
 
-// factoryResetPaths lists all user data paths that should be removed during a factory reset.
-var factoryResetPaths = []string{
-	configPath,
-	configPath + ".bak",
-	imagesFolder,
-	tlsStorePath,
-	sshKeyDir,
-	serialSettingsPath,
-	SerialCommandHistoryPath,
-	failsafeDefaultLastCrashPath,
-	osServicesKeyPath,
+// factoryResetTargets returns all persistent user data, credentials, keys, and
+// logs that must be wiped on a factory reset. Computed dynamically so tests and
+// platform-specific paths (Q1 Pro Wi-Fi, WireGuard, Tailscale, BLE, Dropbear
+// host keys, developer mode flag, logs) are always covered completely.
+func factoryResetTargets() (paths []string, globs []string) {
+	paths = []string{
+		configPath,
+		configPath + ".bak",
+		imagesFolder,
+		tlsStorePath,
+		sshKeyDir,
+		dropbearDir,
+		devModeFile,
+		serialSettingsPath,
+		SerialCommandHistoryPath,
+		failsafeDefaultLastCrashPath,
+		failsafeFile,
+		native.DebugModeFile,
+		osServicesKeyPath,
+		builtinInstallerFolder,
+		supervisor.ErrorDumpDir,
+		supervisor.AppLogPath,
+		q1WifiConfPath,
+		q1WireGuardPath,
+		q1TailscaleDir,
+		q1BleHandoffDir,
+		q1LedModeStatePath,
+	}
+	globs = []string{
+		q1WifiConfPath + ".*",
+		q1WireGuardPath + ".*",
+	}
+	return paths, globs
+}
+
+func performFactoryResetCleanup() []error {
+	if isQ1Pro() {
+		q1Tailscale.Stop()
+		if err := q1WireGuard.Reset(); err != nil {
+			logger.Warn().Err(err).Msg("failed to reset Q1 WireGuard state during factory reset")
+		}
+		if st := q1WifiStation.Load(); st != nil {
+			if err := st.Reset(); err != nil {
+				logger.Warn().Err(err).Msg("failed to reset Q1 Wi-Fi profiles during factory reset")
+			}
+		}
+	}
+
+	// Scrub in-memory credentials so nothing can re-serialize secrets before reboot.
+	configLock.Lock()
+	if config != nil {
+		config.HashedPassword = ""
+		config.LocalAuthToken = ""
+		config.CloudToken = ""
+		config.GoogleIdentity = ""
+		if config.MqttConfig != nil {
+			config.MqttConfig.Password = ""
+		}
+	}
+	configLock.Unlock()
+
+	var errs []error
+	paths, globs := factoryResetTargets()
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if err := os.RemoveAll(p); err != nil {
+			logger.Warn().Err(err).Str("path", p).Msg("failed to remove path during factory reset")
+			errs = append(errs, err)
+		}
+	}
+	for _, pattern := range globs {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, p := range matches {
+			if err := os.RemoveAll(p); err != nil {
+				logger.Warn().Err(err).Str("path", p).Msg("failed to remove matched path during factory reset")
+				errs = append(errs, err)
+			}
+		}
+	}
+	// Stop Dropbear immediately if running so dev SSH closes before reboot.
+	if _, err := os.Stat("/usr/sbin/dropbear.sh"); err == nil {
+		_ = exec.Command("/usr/sbin/dropbear.sh").Run()
+	}
+	return errs
 }
 
 func rpcFactoryReset() error {
-	logger.Info().Msg("Factory reset initiated, removing all user data")
+	logger.Info().Msg("Factory reset initiated, removing all user data and secrets")
 
 	if config.CloudToken != "" && config.CloudURL != "" {
 		if err := rpcDeregisterDevice(); err != nil {
@@ -913,14 +1035,7 @@ func rpcFactoryReset() error {
 		}
 	}
 
-	var errs []error
-	for _, path := range factoryResetPaths {
-		if err := os.RemoveAll(path); err != nil {
-			logger.Warn().Err(err).Str("path", path).Msg("failed to remove path during factory reset")
-			errs = append(errs, err)
-		}
-	}
-
+	errs := performFactoryResetCleanup()
 	if len(errs) > 0 {
 		logger.Warn().Int("errors", len(errs)).Msg("factory reset completed with errors, rebooting anyway")
 	} else {
@@ -1686,6 +1801,7 @@ var rpcHandlers = map[string]RPCHandler{
 	"getQ1WireGuard":             {Func: rpcGetQ1WireGuard},
 	"setQ1WireGuard":             {Func: rpcSetQ1WireGuard, Params: []string{"settings"}},
 	"getQ1HardwareStatus":        {Func: rpcGetQ1HardwareStatus},
+	"getQ1QuickTelemetry":        {Func: rpcGetQ1QuickTelemetry},
 	"resetQ1DisplayPortBridge":   {Func: rpcResetQ1DisplayPortBridge},
 	"getQ1LedMode":               {Func: rpcGetQ1LedMode},
 	"setQ1LedMode":               {Func: rpcSetQ1LedMode, Params: []string{"mode"}},

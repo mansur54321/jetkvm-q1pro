@@ -16,13 +16,29 @@ type TerminalSize struct {
 	Cols int `json:"cols"`
 }
 
+func isTerminalAccessAllowed() bool {
+	devModeState, err := rpcGetDevModeState()
+	return err == nil && devModeState.Enabled
+}
+
 func handleTerminalChannel(d *webrtc.DataChannel) {
 	scopedLogger := terminalLogger.With().
 		Uint16("data_channel_id", *d.ID()).Logger()
 
+	if !isTerminalAccessAllowed() {
+		scopedLogger.Warn().Msg("Rejected terminal channel: developer mode is disabled")
+		_ = d.Close()
+		return
+	}
+
 	var ptmx *os.File
 	var cmd *exec.Cmd
 	d.OnOpen(func() {
+		if !isTerminalAccessAllowed() {
+			scopedLogger.Warn().Msg("Closing terminal channel on open: developer mode is disabled")
+			_ = d.Close()
+			return
+		}
 		cmd = exec.Command("/bin/sh")
 		var err error
 		ptmx, err = pty.Start(cmd)
@@ -55,6 +71,17 @@ func handleTerminalChannel(d *webrtc.DataChannel) {
 	})
 
 	d.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if !isTerminalAccessAllowed() {
+			scopedLogger.Warn().Msg("Closing active terminal channel: developer mode was disabled")
+			if ptmx != nil {
+				_ = ptmx.Close()
+			}
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = d.Close()
+			return
+		}
 		if ptmx == nil {
 			return
 		}

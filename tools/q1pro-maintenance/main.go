@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 
@@ -146,7 +147,7 @@ func run(args []string) error {
 		return err
 	}
 	if args[0] == "verify" {
-		fmt.Fprintf(os.Stdout, "Verified %s (%d bytes), SHA-256 %x\n", bundle.app, len(bundle.image), bundle.digest)
+		fmt.Fprintf(os.Stdout, "Verified %s (%d bytes), SHA-256 %x\n", bundle.app, bundle.imageSize, bundle.digest)
 		return nil
 	}
 	target, err := installTarget()
@@ -156,11 +157,13 @@ func run(args []string) error {
 	if err := target.install(bundle); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stdout, "Verified %d payload bytes in UBI volume 0, SHA-256 %x\n", len(bundle.image), bundle.digest)
+	fmt.Fprintf(os.Stdout, "Verified %d payload bytes in UBI volume 0, SHA-256 %x\n", bundle.imageSize, bundle.digest)
 	return nil
 }
 
 func main() {
+	// Keep Go runtime memory bounded on 256 MiB RV1106 boards during RAM handoff.
+	debug.SetMemoryLimit(16 << 20)
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if os.Getpid() == 1 {

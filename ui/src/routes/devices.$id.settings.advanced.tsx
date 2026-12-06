@@ -159,7 +159,13 @@ export default function SettingsAdvancedRoute() {
         const body = (await resp.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error || `HTTP ${resp.status}`);
       }
+      const result = (await resp.json().catch(() => ({}))) as { warnings?: string[] };
       notifications.success(m.advanced_backup_imported());
+      if (Array.isArray(result.warnings)) {
+        for (const w of result.warnings) {
+          notifications.error(w);
+        }
+      }
     } catch (err) {
       notifications.error(
         m.advanced_backup_import_error({ error: err instanceof Error ? err.message : String(err) }),

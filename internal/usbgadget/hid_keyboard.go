@@ -256,7 +256,7 @@ func (u *UsbGadget) performAutoRelease(key byte) {
 	u.kbdAutoReleaseLock.Lock()
 
 	if u.kbdAutoReleaseTimers[key] == nil {
-		u.log.Warn().Uint8("key", key).Msg("autoRelease timer not found")
+		u.log.Warn().Msg("autoRelease timer not found")
 		u.kbdAutoReleaseLock.Unlock()
 		return
 	}
@@ -282,7 +282,7 @@ func (u *UsbGadget) performAutoRelease(key byte) {
 
 	_, err := u.keypressReport(key, false)
 	if err != nil {
-		u.log.Warn().Uint8("key", key).Msg("failed to release key")
+		u.log.Warn().Err(err).Msg("failed to auto-release held key")
 	}
 }
 
@@ -572,7 +572,7 @@ func (u *UsbGadget) KeyboardReport(modifier byte, keys []byte) error {
 	keyboardMutex.Lock()
 	err := u.keyboardWriteHidFileLocked(modifier, keys)
 	if err != nil && !IsHIDTemporarilyUnavailableError(err) {
-		u.log.Warn().Uint8("modifier", modifier).Uints8("keys", keys).Msg("Could not write keyboard report")
+		u.log.Warn().Err(err).Int("keys_count", len(keys)).Msg("Could not write keyboard report")
 	}
 	u.UpdateKeysDown(modifier, keys)
 	keyboardMutex.Unlock()
@@ -628,7 +628,7 @@ var KeyCodeToMaskMap = map[byte]byte{
 func (u *UsbGadget) keypressReport(key byte, press bool) (KeysDownState, error) {
 	defer u.resetUserInputTime()
 
-	l := u.log.With().Uint8("key", key).Bool("press", press).Logger()
+	l := u.log.With().Bool("press", press).Logger()
 	if l.GetLevel() <= zerolog.DebugLevel {
 		requestID := xid.New()
 		l = l.With().Str("requestID", requestID.String()).Logger()
@@ -645,7 +645,7 @@ func (u *UsbGadget) keypressReport(key byte, press bool) (KeysDownState, error) 
 	// in the client/browser-side code in useKeyboard.ts so make sure to keep
 	// them in sync.
 	var state = u.GetKeysDownState()
-	l.Trace().Interface("state", state).Msg("got keys down state")
+	l.Trace().Int("keys_down_count", len(state.Keys)).Msg("got keys down state")
 
 	modifier := state.Modifier
 	keys := append([]byte(nil), state.Keys...)
@@ -708,7 +708,7 @@ func (u *UsbGadget) keypressReport(key byte, press bool) (KeysDownState, error) 
 func (u *UsbGadget) KeypressReport(key byte, press bool) error {
 	state, err := u.keypressReport(key, press)
 	if err != nil && !IsHIDTemporarilyUnavailableError(err) {
-		u.log.Warn().Uint8("key", key).Bool("press", press).Msg("failed to report key")
+		u.log.Warn().Err(err).Bool("press", press).Msg("failed to report key")
 	}
 
 	isRolledOver := state.Keys[0] == hidErrorRollOver

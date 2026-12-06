@@ -476,6 +476,34 @@ func readQ1HardwareStatus(sysRoot, procRoot string) Q1HardwareStatus {
 	return st
 }
 
+// Q1QuickTelemetry is a lightweight thermal/CPU snapshot for periodic InfoBar
+// polling without invoking wpa_supplicant or statfs on every tick.
+type Q1QuickTelemetry struct {
+	CPUTempC    *float64 `json:"cpuTempC,omitempty"`
+	CPUUsagePct *float64 `json:"cpuUsagePct,omitempty"`
+}
+
+func rpcGetQ1QuickTelemetry() (Q1QuickTelemetry, error) {
+	if !isQ1Pro() {
+		return Q1QuickTelemetry{}, errors.New("Q1 quick telemetry is only available on Q1 Pro")
+	}
+	var qt Q1QuickTelemetry
+	if milliC, ok := readFloatFile(filepath.Join(q1SysRoot, "class", "thermal", "thermal_zone0", "temp")); ok {
+		tempC := round1(milliC / 1000.0)
+		qt.CPUTempC = &tempC
+	}
+	qt.CPUUsagePct = readQ1CPUUsage(q1ProcRoot)
+	return qt, nil
+}
+
+func isQ1DPHostAttached() bool {
+	if !isQ1Pro() {
+		return false
+	}
+	v := readGPIOBool(q1SysRoot, "dp_hpd_in")
+	return v != nil && *v
+}
+
 func rpcGetQ1HardwareStatus() (Q1HardwareStatus, error) {
 	if !isQ1Pro() {
 		return Q1HardwareStatus{}, errors.New("Q1 hardware status is only available on Q1 Pro")

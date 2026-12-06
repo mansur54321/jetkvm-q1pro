@@ -24,12 +24,59 @@ import (
 const (
 	bundleImageLimit   = 206 * (131072 - 4096)
 	bundleArchiveLimit = bundleImageLimit + 32768
+	bundleStreamBufSz  = 64 * 1024
 )
 
+// verifiedBundle describes an Ed25519-verified Q1 Pro maintenance package
+// without holding the 17+ MiB rootfs image in Go heap memory.
 type verifiedBundle struct {
-	image  []byte
-	digest [sha256.Size]byte
-	app    string
+	packagePath string
+	imageOffset int64
+	imageSize   int64
+	digest      [sha256.Size]byte
+	app         string
+}
+
+func (b *verifiedBundle) openImage() (*os.File, *io.SectionReader, error) {
+	if b == nil || b.packagePath == "" || b.imageSize <= 0 {
+		return nil, nil, errors.New("invalid verified bundle metadata")
+	}
+	f, err := openBundleFile(b.packagePath, bundleArchiveLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if b.imageOffset < 0 || b.imageOffset+b.imageSize > info.Size() {
+		f.Close()
+		return nil, nil, errors.New("verified bundle image range exceeds archive size")
+	}
+	return f, io.NewSectionReader(f, b.imageOffset, b.imageSize), nil
+}
+
+// hashImage streams the image member from disk with a small fixed buffer and
+// returns its SHA-256 digest without allocating the whole image in RAM.
+func (b *verifiedBundle) hashImage() ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	f, sr, err := b.openImage()
+	if err != nil {
+		return sum, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := make([]byte, bundleStreamBufSz)
+	n, err := io.CopyBuffer(h, sr, buf)
+	if err != nil {
+		return sum, err
+	}
+	if n != b.imageSize {
+		return sum, errors.New("unexpected short read while hashing bundle image")
+	}
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 // The command accepts ordinary files. O_NONBLOCK keeps a replacement FIFO from
@@ -91,28 +138,44 @@ func bundlePublicKey(path string) (ed25519.PublicKey, error) {
 	return public, nil
 }
 
-// Reading each USTAR header on its own prevents tar.Reader from silently
-// consuming PAX or GNU helper records before one of the three signed-package files.
-func readBundleMember(r io.Reader, name string, min, max int64) ([]byte, error) {
+func readBundleMemberHeader(r io.Reader, name string, min, max int64) (int64, error) {
 	var block [512]byte
 	if _, err := io.ReadFull(r, block[:]); err != nil {
-		return nil, fmt.Errorf("%s header: %w", name, err)
+		return 0, fmt.Errorf("%s header: %w", name, err)
 	}
 	header, err := tar.NewReader(bytes.NewReader(block[:])).Next()
 	if err != nil {
-		return nil, fmt.Errorf("%s tar header: %w", name, err)
+		return 0, fmt.Errorf("%s tar header: %w", name, err)
 	}
 	if header.Format != tar.FormatUSTAR || header.Typeflag != tar.TypeReg || header.Name != name ||
 		header.Linkname != "" || header.Size < min || header.Size > max {
-		return nil, fmt.Errorf("expected regular USTAR member %s (%d..%d bytes)", name, min, max)
+		return 0, fmt.Errorf("expected regular USTAR member %s (%d..%d bytes)", name, min, max)
 	}
-	data := make([]byte, int(header.Size))
+	return header.Size, nil
+}
+
+func verifyTarPadding(r io.Reader, name string, size int64) error {
+	var block [512]byte
+	padding := block[:(512-size%512)%512]
+	if _, err := io.ReadFull(r, padding); err != nil || len(bytes.Trim(padding, "\x00")) != 0 {
+		return fmt.Errorf("invalid tar padding after %s", name)
+	}
+	return nil
+}
+
+// Reading each USTAR header on its own prevents tar.Reader from silently
+// consuming PAX or GNU helper records before one of the three signed-package files.
+func readBundleMember(r io.Reader, name string, min, max int64) ([]byte, error) {
+	size, err := readBundleMemberHeader(r, name, min, max)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, int(size))
 	if _, err := io.ReadFull(r, data); err != nil {
 		return nil, fmt.Errorf("%s payload: %w", name, err)
 	}
-	padding := block[:(512-header.Size%512)%512]
-	if _, err := io.ReadFull(r, padding); err != nil || len(bytes.Trim(padding, "\x00")) != 0 {
-		return nil, fmt.Errorf("invalid tar padding after %s", name)
+	if err := verifyTarPadding(r, name, size); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
@@ -181,6 +244,24 @@ func parseBundleManifest(data []byte) (bundleManifest, error) {
 }
 
 func verifyBundle(packagePath, keyPath string) (*verifiedBundle, error) {
+	return verifyBundleStream(packagePath, keyPath, nil)
+}
+
+func verifyBundleToFile(packagePath, keyPath, destPath string, mode os.FileMode) (*verifiedBundle, error) {
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return nil, err
+	}
+	b, verifyErr := verifyBundleStream(packagePath, keyPath, out)
+	closeErr := out.Close()
+	if verifyErr != nil || closeErr != nil {
+		_ = os.Remove(destPath)
+		return nil, errors.Join(verifyErr, closeErr)
+	}
+	return b, nil
+}
+
+func verifyBundleStream(packagePath, keyPath string, copyTo io.Writer) (*verifiedBundle, error) {
 	key, err := bundlePublicKey(keyPath)
 	if err != nil {
 		return nil, err
@@ -206,24 +287,57 @@ func verifyBundle(packagePath, keyPath string) (*verifiedBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	image, err := readBundleMember(r, "rootfs.sfoo", m.size, m.size)
+	imgSize, err := readBundleMemberHeader(r, "rootfs.sfoo", m.size, m.size)
 	if err != nil {
+		return nil, err
+	}
+	imageOffset := (bundleArchiveLimit + 1) - r.N
+
+	// Validate the 96-byte SFOO/XZ superblock first before streaming the rest.
+	// SFOO rotates four SquashFS v4 fields: block_log is at 20 and compression at 26.
+	var hdr [96]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, fmt.Errorf("rootfs.sfoo header payload: %w", err)
+	}
+	le := binary.LittleEndian
+	used := le.Uint64(hdr[40:48])
+	if string(hdr[:4]) != "SFOO" || le.Uint32(hdr[12:16]) != 262144 || le.Uint16(hdr[20:22]) != 18 ||
+		le.Uint16(hdr[26:28]) != 4 || le.Uint16(hdr[28:30]) != 4 || le.Uint16(hdr[30:32]) != 0 ||
+		used <= 96 || used > uint64(imgSize) {
+		return nil, errors.New("invalid Q1 Pro SFOO/XZ geometry")
+	}
+
+	h := sha256.New()
+	var sink io.Writer = h
+	if copyTo != nil {
+		sink = io.MultiWriter(h, copyTo)
+	}
+	if _, err := sink.Write(hdr[:]); err != nil {
+		return nil, fmt.Errorf("rootfs.sfoo payload: %w", err)
+	}
+	buf := make([]byte, bundleStreamBufSz)
+	remaining := imgSize - int64(len(hdr))
+	if remaining > 0 {
+		if _, err := io.CopyBuffer(sink, io.LimitReader(r, remaining), buf); err != nil {
+			return nil, fmt.Errorf("rootfs.sfoo payload: %w", err)
+		}
+	}
+	if err := verifyTarPadding(r, "rootfs.sfoo", imgSize); err != nil {
 		return nil, err
 	}
 	if err := finishBundleTar(r); err != nil {
 		return nil, err
 	}
-	// SFOO rotates four SquashFS v4 fields: block_log is at 20 and compression at 26.
-	le := binary.LittleEndian
-	used := le.Uint64(image[40:48])
-	if string(image[:4]) != "SFOO" || le.Uint32(image[12:16]) != 262144 || le.Uint16(image[20:22]) != 18 ||
-		le.Uint16(image[26:28]) != 4 || le.Uint16(image[28:30]) != 4 || le.Uint16(image[30:32]) != 0 ||
-		used <= 96 || used > uint64(len(image)) {
-		return nil, errors.New("invalid Q1 Pro SFOO/XZ geometry")
-	}
-	sum := sha256.Sum256(image)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
 	if m.sha256 != hex.EncodeToString(sum[:]) {
 		return nil, errors.New("image SHA-256 differs from signed manifest")
 	}
-	return &verifiedBundle{image: image, digest: sum, app: m.app}, nil
+	return &verifiedBundle{
+		packagePath: packagePath,
+		imageOffset: imageOffset,
+		imageSize:   imgSize,
+		digest:      sum,
+		app:         m.app,
+	}, nil
 }

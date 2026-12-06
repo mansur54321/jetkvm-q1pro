@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jetkvm/kvm/internal/confparser"
 	"github.com/jetkvm/kvm/internal/network/types"
 	"github.com/jetkvm/kvm/internal/usbgadget"
 )
@@ -13,8 +14,8 @@ import (
 const maxConfigImportBytes = 256 * 1024
 
 // ConfigBackup is a portable, credential-free snapshot of user preferences
-// (macros, Wake-on-LAN entries, video/audio/USB/LED/jiggler/network settings).
-// Passwords, auth tokens, and cloud secrets are intentionally excluded.
+// (macros, Wake-on-LAN entries, video/audio/USB/LED/jiggler/TLS/network settings).
+// Passwords, auth tokens, TLS private keys, and cloud/VPN secrets are excluded.
 type ConfigBackup struct {
 	Format               int                  `json:"format"`
 	JigglerEnabled       bool                 `json:"jiggler_enabled"`
@@ -38,11 +39,42 @@ type ConfigBackup struct {
 	Q1LedMode            string               `json:"q1_led_mode,omitempty"`
 }
 
+func cloneNetworkConfig(src *types.NetworkConfig) *types.NetworkConfig {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.IPv4Static != nil {
+		st := *src.IPv4Static
+		if src.IPv4Static.DNS != nil {
+			st.DNS = append([]string(nil), src.IPv4Static.DNS...)
+		}
+		cp.IPv4Static = &st
+	}
+	if src.LLDPTxTLVs != nil {
+		cp.LLDPTxTLVs = append([]string(nil), src.LLDPTxTLVs...)
+	}
+	if src.TimeSyncOrdering != nil {
+		cp.TimeSyncOrdering = append([]string(nil), src.TimeSyncOrdering...)
+	}
+	if src.TimeSyncNTPServers != nil {
+		cp.TimeSyncNTPServers = append([]string(nil), src.TimeSyncNTPServers...)
+	}
+	if src.TimeSyncHTTPUrls != nil {
+		cp.TimeSyncHTTPUrls = append([]string(nil), src.TimeSyncHTTPUrls...)
+	}
+	return &cp
+}
+
 func exportConfigBackup() ConfigBackup {
 	configLock.Lock()
 	defer configLock.Unlock()
 	if config == nil {
 		return ConfigBackup{Format: 1}
+	}
+	tlsMode := config.TLSMode
+	if tlsMode == "" {
+		tlsMode = "disabled"
 	}
 	b := ConfigBackup{
 		Format:               1,
@@ -52,7 +84,7 @@ func exportConfigBackup() ConfigBackup {
 		DisplayMaxBrightness: config.DisplayMaxBrightness,
 		DisplayDimAfterSec:   config.DisplayDimAfterSec,
 		DisplayOffAfterSec:   config.DisplayOffAfterSec,
-		TLSMode:              config.TLSMode,
+		TLSMode:              tlsMode,
 		DefaultLogLevel:      config.DefaultLogLevel,
 		VideoSleepAfterSec:   config.VideoSleepAfterSec,
 		VideoQualityFactor:   config.VideoQualityFactor,
@@ -78,10 +110,7 @@ func exportConfigBackup() ConfigBackup {
 		ud := *config.UsbDevices
 		b.UsbDevices = &ud
 	}
-	if config.NetworkConfig != nil {
-		nc := *config.NetworkConfig
-		b.NetworkConfig = &nc
-	}
+	b.NetworkConfig = cloneNetworkConfig(config.NetworkConfig)
 	return b
 }
 
@@ -134,7 +163,9 @@ func handleConfigImport(c *gin.Context) {
 			return
 		}
 	}
-	if incoming.TLSMode != "" && incoming.TLSMode != "self-signed" && incoming.TLSMode != "user-defined" {
+	switch incoming.TLSMode {
+	case "", "disabled", "self-signed", "custom", "user-defined":
+	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tls_mode"})
 		return
 	}
@@ -149,14 +180,40 @@ func handleConfigImport(c *gin.Context) {
 		}
 	}
 
+	var validatedNetCfg *types.NetworkConfig
+	if incoming.NetworkConfig != nil {
+		nc := cloneNetworkConfig(incoming.NetworkConfig)
+		if isQ1Pro() {
+			if nc.DHCPClient.Valid && nc.DHCPClient.String != "" && nc.DHCPClient.String != "jetdhcpc" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "Q1 Pro requires the built-in jetdhcpc client"})
+				return
+			}
+			nc.DHCPClient.SetValid("jetdhcpc")
+		}
+		if err := confparser.SetDefaultsAndValidate(nc); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid network_config: " + err.Error()})
+			return
+		}
+		validatedNetCfg = nc
+	}
+
+	var warnings []string
 	var applyLed string
 	var applyQuality float64
+	var usbChanged bool
+	var jigglerChanged bool
+	var tlsAppliedWarning string
+
 	configLock.Lock()
 	if config != nil {
+		if config.JigglerEnabled != incoming.JigglerEnabled {
+			jigglerChanged = true
+		}
 		config.JigglerEnabled = incoming.JigglerEnabled
 		if incoming.JigglerConfig != nil {
 			jc := *incoming.JigglerConfig
 			config.JigglerConfig = &jc
+			jigglerChanged = true
 		}
 		if incoming.WakeOnLanDevices != nil {
 			config.WakeOnLanDevices = append([]WakeOnLanDevice(nil), incoming.WakeOnLanDevices...)
@@ -193,6 +250,7 @@ func handleConfigImport(c *gin.Context) {
 		if incoming.UsbConfig != nil {
 			uc := *incoming.UsbConfig
 			config.UsbConfig = &uc
+			usbChanged = true
 		}
 		if incoming.UsbDevices != nil {
 			ud := *incoming.UsbDevices
@@ -200,18 +258,44 @@ func handleConfigImport(c *gin.Context) {
 				ud.Audio = false
 			}
 			config.UsbDevices = &ud
+			usbChanged = true
+		}
+		if validatedNetCfg != nil {
+			config.NetworkConfig = validatedNetCfg
 		}
 		if incoming.Q1LedMode != "" {
 			m, _ := normalizeQ1LedMode(incoming.Q1LedMode)
 			config.Q1LedMode = m
 			applyLed = m
 		}
+		if incoming.TLSMode != "" {
+			tlsAppliedWarning = applyImportedTLSMode(incoming.TLSMode)
+		}
 	}
 	configLock.Unlock()
+
+	if tlsAppliedWarning != "" {
+		warnings = append(warnings, tlsAppliedWarning)
+	}
 
 	if err := SaveConfig(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save imported config: " + err.Error()})
 		return
+	}
+
+	if validatedNetCfg != nil {
+		if networkManager != nil {
+			_ = setHostname(networkManager, validatedNetCfg.Hostname.String, validatedNetCfg.Domain.String)
+			if err := networkManager.SetInterfaceConfig(NetIfName, validatedNetCfg); err != nil {
+				warnings = append(warnings, "network_config saved but could not be applied live: "+err.Error())
+			}
+		}
+		if timeSync != nil {
+			timeSync.SetNetworkConfig(validatedNetCfg)
+			go func() {
+				_ = timeSync.Sync()
+			}()
+		}
 	}
 	if isQ1Pro() && applyLed != "" {
 		_ = applyQ1LedMode(applyLed)
@@ -219,7 +303,22 @@ func handleConfigImport(c *gin.Context) {
 	if applyQuality > 0 && nativeInstance != nil {
 		_ = nativeInstance.VideoSetQualityFactor(applyQuality)
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	if usbChanged && gadget != nil {
+		gadget.SetGadgetConfig(config.UsbConfig)
+		gadget.SetGadgetDevices(effectiveUsbDevices())
+		if err := gadget.UpdateGadgetConfig(); err != nil {
+			warnings = append(warnings, "USB settings saved but live UDC rebind failed: "+err.Error())
+		}
+	}
+	if jigglerChanged {
+		_ = rebuildJigglerCronTab()
+	}
+
+	resp := gin.H{"status": "ok"}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func handleQ1HardwareStatusHTTP(c *gin.Context) {

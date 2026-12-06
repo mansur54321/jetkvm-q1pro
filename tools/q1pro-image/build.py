@@ -16,7 +16,7 @@ from stock import convert, read_stock, VOLUME_SIZE
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = "arm-rockchip830-linux-uclibcgnueabihf"
 KERNEL = "5.10.160-android"
-SYSTEM_VERSION = "0.1.0-q1pro.21"
+SYSTEM_VERSION = "0.1.0-q1pro.22"
 ALSA = "usr/lib/libasound.so.2.0.0"
 FIRMWARE = ["lib/firmware/hpmcu_wrap.bin", "lib/firmware/lt7911d/lt7911d.bin"]
 BLE_TOOLS = ["usr/bin/bluetoothd", "usr/bin/hciattach", "usr/bin/dbus-daemon"]

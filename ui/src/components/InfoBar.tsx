@@ -79,7 +79,7 @@ export default function InfoBar() {
 
     const pollQ1 = () => {
       if (cancelled || !supported || document.visibilityState === "hidden") return;
-      send("getQ1HardwareStatus", {}, (resp: JsonRpcResponse) => {
+      send("getQ1QuickTelemetry", {}, (resp: JsonRpcResponse) => {
         if (cancelled) return;
         if ("error" in resp) {
           supported = false;

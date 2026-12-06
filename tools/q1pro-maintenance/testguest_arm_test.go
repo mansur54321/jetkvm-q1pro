@@ -204,16 +204,23 @@ func TestVirtualUBIMaintenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	length := int64(len(valid.image))
+	length := valid.imageSize
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, vol.Fd(), unix.UBI_IOCVOLUP, uintptr(unsafe.Pointer(&length)))
 	if errno != 0 {
 		vol.Close()
 		t.Fatal(errno)
 	}
-	if _, err := vol.Write(valid.image[:len(valid.image)/3]); err != nil {
+	srcFile, srcReader, err := valid.openImage()
+	if err != nil {
 		vol.Close()
 		t.Fatal(err)
 	}
+	if _, err := io.CopyN(vol, srcReader, length/3); err != nil {
+		srcFile.Close()
+		vol.Close()
+		t.Fatal(err)
+	}
+	srcFile.Close()
 	if err := vol.Close(); err != nil {
 		t.Fatal(err)
 	}

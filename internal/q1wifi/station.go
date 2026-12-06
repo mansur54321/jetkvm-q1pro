@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -255,4 +256,31 @@ func scanEntries(text string) map[string]Scanned {
 		strongest[ssid] = Scanned{SSID: ssid, RSSI: rssi, Secure: secure && !owe, enhancedOpen: owe}
 	}
 	return strongest
+}
+
+// Reset disconnects all configured Wi-Fi networks in wpa_supplicant (when
+// reachable) and removes the persisted wpa_supplicant config and temp files.
+func (s *Station) Reset() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.socket != "" {
+		_, _ = s.cmd("DISCONNECT")
+		_, _ = s.cmd("REMOVE_NETWORK all")
+	}
+	s.lastError = ""
+	if s.config == "" {
+		return nil
+	}
+	var errs []error
+	if err := os.Remove(s.config); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	if matches, err := filepath.Glob(s.config + ".*"); err == nil {
+		for _, p := range matches {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }

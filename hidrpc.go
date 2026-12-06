@@ -8,7 +8,6 @@ import (
 
 	"github.com/jetkvm/kvm/internal/hidrpc"
 	"github.com/jetkvm/kvm/internal/usbgadget"
-	"github.com/rs/zerolog"
 )
 
 var hidWheelReport = rpcWheelReport
@@ -84,14 +83,16 @@ func handleHidRPCInput(message hidrpc.Message, session *Session) error {
 func onHidMessage(msg hidQueueMessage, session *Session) {
 	data := msg.Data
 
+	// Never log raw HID payload bytes or decoded keycodes/coordinates: app.log
+	// is included in diagnostics bundles and would otherwise leak keystrokes/passwords.
 	scopedLogger := hidRPCLogger.With().
 		Str("channel", msg.channel).
-		Bytes("data", data).
+		Int("length", len(data)).
 		Logger()
 	scopedLogger.Debug().Msg("HID RPC message received")
 
 	if len(data) < 1 {
-		scopedLogger.Warn().Int("length", len(data)).Msg("received empty data in HID RPC message handler")
+		scopedLogger.Warn().Msg("received empty data in HID RPC message handler")
 		return
 	}
 
@@ -102,9 +103,7 @@ func onHidMessage(msg hidQueueMessage, session *Session) {
 		return
 	}
 
-	if scopedLogger.GetLevel() <= zerolog.DebugLevel {
-		scopedLogger = scopedLogger.With().Str("descr", message.String()).Logger()
-	}
+	scopedLogger = scopedLogger.With().Uint8("msg_type", uint8(message.Type())).Logger()
 
 	t := time.Now()
 	handleHidRPCMessage(message, session)

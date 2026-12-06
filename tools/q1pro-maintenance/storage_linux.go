@@ -202,15 +202,23 @@ func volumeHash(vol *os.File, size int64) ([32]byte, error) {
 }
 
 func (t *volumeTarget) install(b *verifiedBundle) error {
-	if b == nil || len(b.image) == 0 || int64(len(b.image)) > t.capacity || sha256.Sum256(b.image) != b.digest {
-		return errors.New("invalid in-memory software image")
+	if b == nil || b.imageSize <= 0 || b.imageSize > t.capacity {
+		return errors.New("invalid verified software bundle")
+	}
+	// Re-verify the image digest on disk before invoking UBI_IOCVOLUP.
+	checked, err := b.hashImage()
+	if err != nil {
+		return fmt.Errorf("re-verify software bundle: %w", err)
+	}
+	if checked != b.digest {
+		return errors.New("software bundle digest changed before UBI update")
 	}
 	vol, err := t.open(os.O_RDWR)
 	if err != nil {
 		return err
 	}
 	defer vol.Close()
-	size := int64(len(b.image))
+	size := b.imageSize
 	interrupted, err := interruptedVolume()
 	if err != nil {
 		return err
@@ -224,13 +232,29 @@ func (t *volumeTarget) install(b *verifiedBundle) error {
 			return nil
 		}
 	}
+	srcFile, srcReader, err := b.openImage()
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
 	// The kernel takes exclusive ownership before setting the on-flash update marker.
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, vol.Fd(), unix.UBI_IOCVOLUP, uintptr(unsafe.Pointer(&size)))
 	if errno != 0 {
 		return fmt.Errorf("begin exclusive UBI software-volume update: %w", errno)
 	}
-	if _, err := vol.Write(b.image); err != nil {
+	writeHash := sha256.New()
+	buf := make([]byte, 128*1024) // 128 KiB, exact multiple of 2048 B NAND page size
+	written, err := io.CopyBuffer(vol, io.TeeReader(srcReader, writeHash), buf)
+	if err != nil {
 		return fmt.Errorf("write UBI software volume: %w", err)
+	}
+	if written != size {
+		return fmt.Errorf("short UBI software volume write: %d of %d bytes", written, size)
+	}
+	var writtenSum [sha256.Size]byte
+	writeHash.Sum(writtenSum[:0])
+	if writtenSum != b.digest {
+		return errors.New("software bundle changed during UBI update write")
 	}
 	if err := vol.Sync(); err != nil {
 		return err

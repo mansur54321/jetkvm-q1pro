@@ -30,8 +30,8 @@ is_local_mac() {
         *) return 1 ;;
     esac
 }
-is_local_mac "f6:83:a5:71:ae:42"
-is_local_mac "fe:fa:57:dd:7f:9e"
-! is_local_mac "8c:ae:db:2c:85:79"
-! is_local_mac "54:3a:d6:83:a9:86"
+is_local_mac "02:11:22:33:44:55"
+is_local_mac "fe:00:53:00:00:01"
+! is_local_mac "00:11:22:33:44:55"
+! is_local_mac "00:53:00:aa:bb:cc"
 echo "PASS deterministic eth0 MAC derivation"

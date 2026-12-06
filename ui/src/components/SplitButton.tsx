@@ -143,7 +143,16 @@ export function SplitButtonCaret({
                   item.disabled && "pointer-events-none opacity-50",
                 )}
                 disabled={item.disabled}
-                onClick={item.onClick}
+                onClick={() => {
+                  item.onClick();
+                  // HeadlessUI restores focus to MenuButton on close; blur it so
+                  // subsequent keystrokes flow back to the target KVM session.
+                  setTimeout(() => {
+                    if (document.activeElement instanceof HTMLElement) {
+                      document.activeElement.blur();
+                    }
+                  }, 0);
+                }}
               >
                 {item.icon && (
                   <item.icon

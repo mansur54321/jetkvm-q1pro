@@ -5,12 +5,14 @@ package main
 import (
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
+	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) {
@@ -33,13 +35,19 @@ func TestMain(m *testing.M) {
 				if err != nil {
 					return err
 				}
-				size := int64(len(b.image))
+				size := b.imageSize
 				_, _, errno := unix.Syscall(unix.SYS_IOCTL, file.Fd(), unix.UBI_IOCVOLUP, uintptr(unsafe.Pointer(&size)))
 				if errno != 0 {
 					file.Close()
 					return errno
 				}
-				_, err = file.Write(b.image[:131072])
+				srcFile, srcReader, err := b.openImage()
+				if err != nil {
+					file.Close()
+					return err
+				}
+				_, err = io.CopyN(file, srcReader, 131072)
+				srcFile.Close()
 				if closeErr := file.Close(); err == nil {
 					err = closeErr
 				}

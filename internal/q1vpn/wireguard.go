@@ -484,3 +484,31 @@ func (m *Manager) apply(next saved) error {
 	}
 	return nil
 }
+
+// Reset stops any active WireGuard tunnel, clears in-memory key material, and
+// removes the persisted WireGuard config file (and any temp files) from disk.
+func (m *Manager) Reset() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active != nil {
+		m.active.close()
+		m.active = nil
+	}
+	m.config = nil
+	m.lastError = ""
+	if m.path == "" {
+		return nil
+	}
+	var errs []error
+	if err := os.Remove(m.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	if matches, err := filepath.Glob(m.path + ".*"); err == nil {
+		for _, p := range matches {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}

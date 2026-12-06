@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,8 +139,26 @@ func TestVerifyBundleSignedMetadata(t *testing.T) {
 	meta := append([]byte(" \n"), bundleTestJSON(t, bundleTestMetadata(image))...)
 	entries := signedBundleTestEntries(key, meta, image)
 	writeBundleTestFile(t, dst, bundleTestTar(t, entries))
-	if bundle, err := verifyBundle(dst, pub); err != nil || bundle.app != "0.1.0-test" || bundle.digest != sha256.Sum256(image) || !bytes.Equal(bundle.image, image) {
+	bundle, err := verifyBundle(dst, pub)
+	if err != nil || bundle.app != "0.1.0-test" || bundle.digest != sha256.Sum256(image) || bundle.imageSize != int64(len(image)) {
 		t.Fatalf("failed to verify original signed bytes: %v", err)
+	}
+	f, sr, err := bundle.openImage()
+	if err != nil {
+		t.Fatalf("openImage: %v", err)
+	}
+	gotBytes, err := io.ReadAll(sr)
+	f.Close()
+	if err != nil || !bytes.Equal(gotBytes, image) {
+		t.Fatalf("streamed image mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+	// Verify streaming copy to disk (verifyBundleToFile) writes exact bytes cleanly.
+	extracted := filepath.Join(t.TempDir(), "root.img")
+	if b2, err := verifyBundleToFile(dst, pub, extracted, 0400); err != nil || b2.digest != bundle.digest {
+		t.Fatalf("verifyBundleToFile: %v", err)
+	}
+	if diskBytes, err := os.ReadFile(extracted); err != nil || !bytes.Equal(diskBytes, image) {
+		t.Fatalf("extracted root.img mismatch: err=%v", err)
 	}
 	_, _, other := bundleTestKey(t, t.TempDir())
 	for _, keyPath := range []string{priv, other} {
@@ -292,7 +311,29 @@ func TestVerifyPackagePyPack(t *testing.T) {
 		t.Fatalf("pack: %v: %s", err, output)
 	}
 	got, err := verifyBundle(dst, pub)
-	if err != nil || !bytes.Equal(got.image, b) || got.digest != sha256.Sum256(b) || got.app != "0.1.0-test" {
+	if err != nil || got.imageSize != int64(len(b)) || got.digest != sha256.Sum256(b) || got.app != "0.1.0-test" {
 		t.Fatalf("Python pack/Go verify mismatch: %v", err)
+	}
+	if sum, err := got.hashImage(); err != nil || sum != sha256.Sum256(b) {
+		t.Fatalf("hashImage mismatch: %v", err)
+	}
+}
+
+func TestCheckHandoffMemoryHeadroom(t *testing.T) {
+	dir := t.TempDir()
+	lowMem := filepath.Join(dir, "meminfo-low")
+	if err := os.WriteFile(lowMem, []byte("MemTotal:       251352 kB\nMemAvailable:    16384 kB\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkHandoffMemoryHeadroom(dir, lowMem, 20<<20); err == nil {
+		t.Fatal("expected checkHandoffMemoryHeadroom to reject low available RAM")
+	}
+
+	okMem := filepath.Join(dir, "meminfo-ok")
+	if err := os.WriteFile(okMem, []byte("MemTotal:       251352 kB\nMemAvailable:   160000 kB\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkHandoffMemoryHeadroom(dir, okMem, 20<<20); err != nil {
+		t.Fatalf("expected checkHandoffMemoryHeadroom to pass with 160 MiB RAM, got: %v", err)
 	}
 }
