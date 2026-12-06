@@ -191,6 +191,14 @@ export default function KvmIdRoute() {
   const attachPeerConnection = useCallback(
     (pc: RTCPeerConnection) => {
       pc.ontrack = function (event) {
+        if (event.track.kind === "video" && event.receiver) {
+          const receiver = event.receiver as RTCRtpReceiver & {
+            jitterBufferTarget?: number | null;
+            playoutDelayHint?: number;
+          };
+          if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+          if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0;
+        }
         // Assemble a single canonical MediaStream from every incoming track.
         // We don't trust event.streams[0]: when the answer SDP omits a=msid
         // for a track (pion does this for audio in some configurations),

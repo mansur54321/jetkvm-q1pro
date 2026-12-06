@@ -502,7 +502,10 @@ func (s *Session) attachAudioTrack(offerSDP string) error {
 			SDPFmtpLine: opusStereoFmtp,
 		}
 	}
-	track, err := webrtc.NewTrackLocalStaticSample(cap, "audio", "kvm")
+	// Give audio its own MediaStream ID ("kvm-audio") so Chromium's WebRTC
+	// RtpStreamsSynchronizer never stalls video frames behind NetEQ's 45–60 ms
+	// audio jitter buffer. The UI merges all tracks into one MediaStream in ontrack.
+	track, err := webrtc.NewTrackLocalStaticSample(cap, "audio", "kvm-audio")
 	if err != nil {
 		return err
 	}
@@ -1067,15 +1070,15 @@ func newSession(config SessionConfig) (*Session, error) {
 		scopedLogger.Warn().Err(err).Msg("Failed to register default interceptors")
 		return nil, err
 	}
-	// Use a tight playout-delay ceiling on LAN (0..10 ms to preserve wire-like
-	// responsiveness), and a 10..40 ms window over tunneled/WAN routes
-	// (WireGuard/Tailscale/Cloud) so WAN jitter and RTX retransmissions do not
-	// freeze frames while keeping latency low (~15-22 ms instead of 45-65 ms).
+	// On LAN/Wi-Fi, stamp min=max=0 so Chromium enables kZeroPlayoutDelay
+	// (immediate decode & render with ~0 ms jitterBufferMinimumDelay instead
+	// of VCMTiming's 50–95 ms floor). Over tunneled/WAN routes, allow 0..10 ms
+	// ceiling without imposing a mandatory 10 ms minimum floor.
 	isTunneled := config.TunnelMux != nil || config.IsCloud || config.UserspaceTailscaleIP != ""
 	if isTunneled {
-		interceptorRegistry.Add(playoutdelay.NewFactoryWithBounds(1, 4))
-	} else {
 		interceptorRegistry.Add(playoutdelay.NewFactoryWithBounds(0, 1))
+	} else {
+		interceptorRegistry.Add(playoutdelay.NewFactory())
 	}
 	// The tap is the last interceptor: it sees each video packet of the
 	// track one time, and no packet that is sent again.

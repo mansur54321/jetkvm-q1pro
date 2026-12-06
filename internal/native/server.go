@@ -172,7 +172,7 @@ func classifyAnnexB(codecType int, frame []byte) annexBInfo {
 	return info
 }
 
-const serverVideoQueueDepth = 12
+const serverVideoQueueDepth = 4
 
 type queuedServerFrame struct {
 	buf   []byte
@@ -181,10 +181,9 @@ type queuedServerFrame struct {
 }
 
 // asyncVideoWriter decouples VENC output release (RK_MPI_VENC_ReleaseStream)
-// from Unix socket backpressure via a bounded 12-frame FIFO ring (~200 ms at
-// 60 fps): normal IDR bursts over LAN, Wi-Fi, or WireGuard pass through at
-// full 60 fps with zero P-frame drops, while sustained stalls (>12 frames)
-// flush stale P-frames and resync on a fresh IDR.
+// from Unix socket backpressure via a tight 4-frame FIFO ring (~66 ms cap at
+// 60 fps): normal IDR bursts pass through at full 60 fps with zero P-frame
+// drops while preventing multi-hundred-millisecond IPC bufferbloat.
 type asyncVideoWriter struct {
 	mu           sync.Mutex
 	queue        []queuedServerFrame

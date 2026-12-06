@@ -22,6 +22,10 @@ export interface AbsMouseMoveHandlerProps {
 const WHEEL_PIXELS_PER_NOTCH = 40;
 const WHEEL_IDLE_RESET_MS = 600;
 const MAX_REL_STEP = 127;
+// Leading-edge 4 ms (250 Hz) relative mouse coalescing: sends the first move
+// with 0 ms delay instead of waiting for a 16.6 ms 60 Hz animation frame, while
+// still preventing 1000 Hz gaming mice from flooding WebRTC/USB HID.
+const REL_MOUSE_COALESCE_MS = 4;
 
 export default function useMouse() {
   // states
@@ -36,11 +40,12 @@ export default function useMouse() {
   // Track last absolute mouse position and buttons
   const lastAbsPos = useRef({ x: 0, y: 0 });
   const absLastButtons = useRef<number | null>(null);
-  // Sub-pixel residual, rAF coalescing buffer, and client-position fallback for relative mode
+  // Sub-pixel residual, leading-edge coalescing buffer, and client-position fallback for relative mode
   const relRemainder = useRef({ x: 0, y: 0 });
   const relPending = useRef({ x: 0, y: 0, buttons: 0, dirty: false });
   const relLastButtons = useRef<number | null>(null);
-  const relRafId = useRef<number | null>(null);
+  const relFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const relLastFlushTs = useRef<number>(0);
   const lastRelClient = useRef<{ x: number; y: number } | null>(null);
   // Fractional pixel accumulator so Apple Trackpad / Magic Mouse smooth scroll feels natural
   const wheelAccum = useRef({ x: 0, y: 0, lastTs: 0 });
@@ -68,12 +73,13 @@ export default function useMouse() {
   );
 
   const flushRelMouseMovement = useCallback(() => {
-    if (relRafId.current !== null) {
-      cancelAnimationFrame(relRafId.current);
-      relRafId.current = null;
+    if (relFlushTimer.current !== null) {
+      clearTimeout(relFlushTimer.current);
+      relFlushTimer.current = null;
     }
     const pending = relPending.current;
     if (!pending.dirty) return;
+    relLastFlushTs.current = performance.now();
     const dx = pending.x;
     const dy = pending.y;
     const b = pending.buttons;
@@ -111,7 +117,8 @@ export default function useMouse() {
       if (mouseMode !== "relative") return;
       // Keep L/R/M/X1/X2; drop pen-eraser and any future high bits.
       const b = buttons & 0x1f;
-      const scale = Number.isFinite(mouseSensitivity) && mouseSensitivity > 0 ? mouseSensitivity : 1;
+      const scale =
+        Number.isFinite(mouseSensitivity) && mouseSensitivity > 0 ? mouseSensitivity : 1;
       const sx = (Number.isFinite(x) ? x : 0) * scale;
       const sy = (Number.isFinite(y) ? y : 0) * scale;
       const buttonChanged = relLastButtons.current === null || b !== relLastButtons.current;
@@ -128,15 +135,20 @@ export default function useMouse() {
       pending.buttons = b;
       pending.dirty = true;
 
-      // Flush immediately on button transitions or explicit immediate calls;
-      // coalesce high-frequency pointermove deltas to ~60Hz rAF frames so
-      // high-polling mice do not backlog WebRTC/USB HID on iOS/iPadOS/Android.
-      if (immediate || buttonChanged) {
+      // Flush immediately on button transitions, explicit immediate calls, or
+      // leading edge (>= REL_MOUSE_COALESCE_MS since last flush) for 0 ms
+      // first-move latency; coalesce rapid bursts within 4 ms.
+      const now = performance.now();
+      const elapsed = now - relLastFlushTs.current;
+      if (immediate || buttonChanged || elapsed >= REL_MOUSE_COALESCE_MS) {
         flushRelMouseMovement();
         return;
       }
-      if (relRafId.current === null) {
-        relRafId.current = requestAnimationFrame(flushRelMouseMovement);
+      if (relFlushTimer.current === null) {
+        relFlushTimer.current = setTimeout(
+          flushRelMouseMovement,
+          Math.max(1, Math.ceil(REL_MOUSE_COALESCE_MS - elapsed)),
+        );
       }
     },
     [mouseMode, mouseSensitivity, flushRelMouseMovement],
@@ -144,9 +156,9 @@ export default function useMouse() {
 
   useEffect(() => {
     return () => {
-      if (relRafId.current !== null) {
-        cancelAnimationFrame(relRafId.current);
-        relRafId.current = null;
+      if (relFlushTimer.current !== null) {
+        clearTimeout(relFlushTimer.current);
+        relFlushTimer.current = null;
       }
       if (blockWheelTimerRef.current !== null) {
         clearTimeout(blockWheelTimerRef.current);
@@ -161,9 +173,9 @@ export default function useMouse() {
     if (relPending.current.dirty) {
       flushRelMouseMovement();
     }
-    if (relRafId.current !== null) {
-      cancelAnimationFrame(relRafId.current);
-      relRafId.current = null;
+    if (relFlushTimer.current !== null) {
+      clearTimeout(relFlushTimer.current);
+      relFlushTimer.current = null;
     }
     relPending.current = { x: 0, y: 0, buttons: relLastButtons.current ?? 0, dirty: false };
     lastRelClient.current = null;

@@ -281,7 +281,7 @@ func (p *NativeProxy) toProcessCommand() (*cmdWrapper, error) {
 	return cmd, nil
 }
 
-const proxyVideoQueueDepth = 12
+const proxyVideoQueueDepth = 4
 
 type queuedProxyFrame struct {
 	buf []byte
