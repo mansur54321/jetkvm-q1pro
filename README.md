@@ -1,20 +1,20 @@
 # JetKVM for OrayBox Q1 Pro
 
-Local, browser-based KVM for the **OrayBox XRK-Q1Pro** (Rockchip RV1106). View the connected host's 1080p60 display, hear 48 kHz stereo audio, and control keyboard, mouse, and multi-touch HID over Ethernet, Wi-Fi, or WireGuard without an Oray account. **R22** runs headless JetKVM on the board's factory `5.10.160-android` kernel with all stock hardware drivers and firmware.
+Local, browser-based KVM for the **OrayBox XRK-Q1Pro** (Rockchip RV1106). View the connected host's 1080p60 display, hear 48 kHz stereo audio, and control keyboard, mouse, and multi-touch HID over Ethernet, Wi-Fi, or WireGuard without an Oray account. **R23** runs headless JetKVM on the board's factory `5.10.160-android` kernel with all stock hardware drivers and firmware.
 
-**[Download R22](https://github.com/mansur54321/jetkvm-q1pro/releases/tag/v0.1.0-q1pro.22)** · **[Installation and recovery](INSTALL.md)** · **[Build from source](BUILD.md)** · **[Report an issue](https://github.com/mansur54321/jetkvm-q1pro/issues/new)**
+**[Download R23](https://github.com/mansur54321/jetkvm-q1pro/releases/tag/v0.1.0-q1pro.23)** · **[Installation and recovery](INSTALL.md)** · **[Build from source](BUILD.md)** · **[Report an issue](https://github.com/mansur54321/jetkvm-q1pro/issues/new)**
 
 ## Choose your installation path
 
 | What your Q1 Pro runs today | Path | What happens to settings |
 | --- | --- | --- |
 | Oray factory firmware `1.0.0_87160a` | Assemble the release locally with your board's factory backup, then upload it in **System Recovery Mode** | The full installer recreates the settings volume |
-| JetKVM R3–R21 from this port | Use the signed `q1-handoff` maintenance updater when you have the exact currently installed system volume | Replaces only the system volume and preserves all settings, Wi-Fi, WireGuard, and SSH host keys |
+| JetKVM R3–R22 from this port | Use the signed `q1-handoff` maintenance updater when you have the exact currently installed system volume | Replaces only the system volume and preserves all settings, Wi-Fi, WireGuard, and SSH host keys |
 | Anything else | Check the model and firmware build before proceeding | Compatibility is unverified |
 
 The release install kit includes the prebuilt headless ARM application (`jetkvm_app-armv7`), `libopus.so.0`, the static ARM maintenance updater (`q1-handoff-armv7`), full source, and installer tooling. The assembler uses factory components from your own backup to produce the flashable `.bin` and matched factory rollback image. Keep your backups and generated images private.
 
-## What works on R22
+## What works on R23
 
 - **1080p60 H.264 / H.265 video.** Hardware capture uses 4-buffer YUYV DMA (`RK_FMT_YUV422_YUYV`) into Rockit VENC with single-pass rate control (`H264E_PROFILE_MAIN` matched to WebRTC `4d001f`, or H.265 Main), exact DMABUF ring-offset cache synchronization with wrap-around handling, automatic `rkcif` CSI size/overflow ring flushing, zero-allocation Annex-B NAL scanning, 5 stream quality presets (`0.1` Bandwidth Saver to `1.5` Ultra), live bitrate updates without capture teardown, RTCP PLI/FIR & on-demand IDR keyframe recovery (`~36 ms`), and full-brightness `<video>` playback with LAN HTTP Pointer Lock.
 - **48 kHz stereo Opus audio with adaptive HDMI/I2S resampling.** Captures DisplayPort audio from `rockchipdpin` and encodes full-band 48 kHz stereo Opus (128 kbps, in-band FEC) with G.722 and PCMU fallbacks. An adaptive 4-point Catmull-Rom stereo resampler tracks the real HDMI/I2S slave clock (such as 44.1 kHz from iPadOS) and resamples cleanly to 48 kHz (`50.00 pkt/s`) while bypassing bit-exact at 48 kHz. Includes instant ActionBar mute toggle and live volume slider.
@@ -30,7 +30,9 @@ The release install kit includes the prebuilt headless ARM application (`jetkvm_
 
 On the tested board, R21 uses ~**42.6 MiB total PSS** across all `jetkvm_app` processes (`GOGC=60`, `GOMEMLIMIT=80MiB`, leaving ~195 MiB RAM available) and ~**44 MiB of free storage** on `rootfs_data` for settings and small images. Multi-gigabyte remote HTTP Range ISO streaming and FunctionFS OS Services require kernel features not present in the factory `5.10.160-android` kernel (tested separately on a custom ARM QEMU kernel).
 
-## Highlights since R4 (R5–R22)
+## Highlights since R4 (R5–R23)
+
+- **R23 ultra-low input lag:** restored true `playout-delay (0, 0)` on LAN/Wi-Fi (enabling Chromium `kZeroPlayoutDelay`, `0.76 ms` video jitter buffer) and `(0, 1)` (`0..10 ms`) over WireGuard/tunneled routes (`0.69 ms` video jitter buffer at 60 fps / 0 drops); decoupled audio into a separate MediaStream ID (`kvm-audio`) so NetEQ's `60–100 ms` audio buffer never stalls video frames via WebRTC A/V sync; set receiver-side `jitterBufferTarget = 0` & `playoutDelayHint = 0` on the video track; replaced 16.6 ms trailing-edge rAF relative mouse coalescing with 0 ms leading-edge / 4 ms (250 Hz) coalescing (`0.4 ms` send latency); tightened IPC video FIFOs from `12` to `4` frames to prevent burst bufferbloat.
 
 - **R22 security hardening, backup fidelity, low-RAM streaming updates & UX fixes:** enforced Developer Mode authorization on the `terminal` WebRTC DataChannel (including active-session revocation) and `/webrtc/stats` timing log; removed all raw HID bytes, keycodes, macros, and secret parameters from `hidrpc`, `jsonrpc`, and `usbgadget` logs so diagnostics bundles never record keystrokes; fixed portable JSON backup/restore for `custom` / `self-signed` / `disabled` TLS (verifying installed custom cert with safe fallback warning) and validated `network_config` restoration; expanded Factory Reset to wipe all Q1 Pro secrets (Wi-Fi profiles, WireGuard keys, Tailscale state, BLE pairing state, Dropbear host & authorized keys, devmode flag, TLS keys, logs, crash dumps, and in-memory tokens); converted `q1-handoff` to zero-buffer streaming verification & UBI writing (`64 KiB`/`128 KiB` buffers, `16 MiB` Go memory cap, pre-flight `/run` tmpfs & `MemAvailable` headroom checks); fixed `ActionBar`/`SplitButton` focus-steal after clicking Mute/Screenshot/Quick Shortcuts, added independent per-popover focus tracking, switched `InfoBar` to lightweight `getQ1QuickTelemetry` (no `wpa_supplicant` polling), and added DisplayPort HPD-assisted USB reconnect after soft reboots.
 
