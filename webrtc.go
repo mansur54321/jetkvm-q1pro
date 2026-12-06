@@ -1172,6 +1172,11 @@ func newSession(config SessionConfig) (*Session, error) {
 				notifyFailsafeMode(session)
 			})
 		case "terminal":
+			if !isTerminalAccessAllowed() {
+				scopedLogger.Warn().Msg("Rejected terminal DataChannel: developer mode is disabled")
+				_ = d.Close()
+				return
+			}
 			handleTerminalChannel(d)
 		case "serial":
 			handleSerialChannel(d)
